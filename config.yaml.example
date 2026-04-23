@@ -1,0 +1,21 @@
+telegram:
+  token: "YOUR_BOT_TOKEN_HERE"
+  allowed_users:
+    - 123456789   # your Telegram user ID
+
+ssh:
+  connect_timeout: 10
+  command_timeout: 30
+  banner_timeout: 15
+  strict_host_key_checking: false  # set true + known_hosts_path for production
+
+storage:
+  db_path: "data/audit.db"
+
+llm:
+  provider: "off"            # off | anthropic | openai | openrouter
+  api_key: ""
+  model: ""                  # e.g. claude-haiku-4-5-20251001 or gpt-4o-mini
+  dispatch_model: ""         # separate (cheaper) model for check selection; falls back to model
+  base_url: ""               # for openrouter: https://openrouter.ai/api/v1
+  summarize_commands: false  # use LLM to summarize /command results (costs tokens)
