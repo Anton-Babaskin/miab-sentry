@@ -1,168 +1,177 @@
 # miab-sentry
 
-Telegram-based MailOps agent for managing and diagnosing mail servers over SSH from a separate control node.
+Telegram-агент для диагностики почтовых серверов по SSH. Управляет
+Mail-in-a-Box, обычными Linux-серверами, WireGuard-шлюзами и узлами Proxmox
+с отдельной управляющей ноды.
 
-## Architecture
+Гибридный: детерминированное ядро выполняет проверки и действия, опциональный
+LLM-слой понимает вопросы на русском и объясняет результаты. **Без LLM работает
+полностью** — это режим по умолчанию.
+
+---
+
+## Как это работает
 
 ```
-Control node (this VPS)
-  └── miab-sentry bot
-        ├── Telegram UI  (menus, inline keyboards, slash commands)
-        ├── Core         (router, dispatcher)
-        ├── SSH layer    (whitelisted commands only)
-        ├── Checks       (system, mail, fail2ban, TLS, backup ...)
-        ├── Actions      (restart, upgrade, reboot — require confirmation)
-        ├── LLM layer    (optional: explain/summarize results)
-        └── Audit log    (SQLite)
-            │
-            SSH key-based
-            │
-Mail servers  (MIAB, generic Linux)
+Telegram → handlers → dispatcher → SSH (asyncssh) → checks → formatting
+                          ↓                            ↑
+                      LLM (опц.)  ─── выбор проверок ──┘
+                          ↓
+                       audit.db
 ```
 
-## Quick Start
+Свободный текст обрабатывается как агент: модель выбирает нужные проверки
+через tool-call, они выполняются обычным путём, затем модель объясняет
+результат. Спросите «какие сертификаты истекают» — выполнится проверка `tls`,
+а не фиксированный набор.
 
-### 1. Deploy
+## Безопасность
+
+- **Произвольные shell-команды невозможны.** Каждая команда — запись в
+  whitelist профиля (`CommandSpec`) с объявленным типом для каждого параметра.
+  Значения валидируются и проходят `shlex.quote` перед подстановкой; шаблон без
+  объявленного параметра падает при импорте.
+- **Данные из вывода сервера не попадают в shell.** Имена jail из
+  `fail2ban-client status` валидируются как идентификаторы; всё остальное
+  отклоняется и показывается оператору.
+- **`inventory.yaml` валидируется при загрузке.** `extra` — типизированная
+  pydantic-модель, а не произвольный словарь.
+- **Мутирующие команды отделены.** Помеченные `mutating` недоступны на пути
+  проверок и требуют подтверждения кнопкой; владельца проверяем до списания
+  заявки, поэтому чужой пользователь не может её погасить.
+- Allowlist пользователей Telegram (опционально — и чатов), проверяется на всех
+  входах, включая callback-кнопки. **Отказы пишутся в аудит.**
+- Проверка ключа хоста включена по умолчанию.
+- Аудит пишет параметры действий; файл журнала — `chmod 600`.
+
+## Быстрый старт
 
 ```bash
-git clone <repo> /tmp/miab-sentry
-cd /tmp/miab-sentry
+git clone <repo> /tmp/miab-sentry && cd /tmp/miab-sentry
 sudo bash bootstrap.sh
 ```
 
-### 2. Configure
+Скрипт создаёт системного пользователя, venv, SSH-ключ и systemd-юнит,
+затем печатает публичный ключ и дальнейшие шаги. Требуется Python ≥ 3.10.
+
+Проверка конфигурации без запуска:
 
 ```bash
-nano /opt/miab-sentry/config.yaml
-nano /opt/miab-sentry/inventory.yaml
+.venv/bin/python -m miab_sentry.main --dry-run \
+    --config config.yaml --inventory inventory.yaml
 ```
 
-Minimum `config.yaml`:
-```yaml
-telegram:
-  token: "YOUR_BOT_TOKEN"
-  allowed_users:
-    - 123456789
-```
+## Команды
 
-### 3. Add SSH key to mail servers
-
-```bash
-cat /opt/miab-sentry/.ssh/id_ed25519.pub
-# Add this to /root/.ssh/authorized_keys on each mail server
-```
-
-### 4. Start
-
-```bash
-python -m miab_sentry.main --dry-run   # validate
-systemctl start miab-sentry
-journalctl -fu miab-sentry
-```
-
-## Telegram Commands
-
-| Command | Description |
+| Команда | Что делает |
 |---|---|
-| `/start` | Main menu |
-| `/hosts` | List servers |
-| `/health <host>` | System + services + mail queue |
-| `/system <host>` | CPU, memory, disk |
-| `/updates <host>` | Package updates |
-| `/services <host>` | Service statuses |
-| `/mailq <host>` | Mail queue |
-| `/mailq_deferred <host>` | Deferred queue |
-| `/mail_errors_out <host>` | Outbound errors |
-| `/mail_errors_in <host>` | Inbound rejections |
-| `/stats_senders <host>` | Top senders |
-| `/stats_domains <host>` | Top domains |
-| `/fail2ban <host>` | Fail2ban status |
-| `/tls <host>` | TLS cert expiry |
-| `/backup <host>` | Backup freshness |
-| `/restart <service> <host>` | Restart service (confirm) |
-| `/upgrade <host>` | Install updates (confirm) |
-| `/reboot <host>` | Reboot server (confirm) |
+| `/start`, `/help`, `/hosts` | Меню, справка, список серверов |
+| `/health <хост>` | Система + сервисы + очередь |
+| `/system` `/services` `/updates` | Ресурсы, юниты, обновления |
+| `/mailq` `/mailq_deferred` | Очередь и отложенные письма |
+| `/mail_errors_out` `/mail_errors_in` | Ошибки доставки |
+| `/stats_senders` `/stats_domains` | Топ отправителей и доменов |
+| `/fail2ban` `/tls` `/backup` | Баны, сертификаты, свежесть бэкапов |
+| `/miab` | Встроенная диагностика Mail-in-a-Box |
+| `/vpn` `/pve` | WireGuard; узел, гости и хранилища Proxmox |
+| `/restart <сервис> <хост>` | Перезапуск сервиса — с подтверждением |
+| `/upgrade` `/reboot` | Обновление, перезагрузка — с подтверждением |
 
-Host argument is optional if previously selected via menu.
+Аргумент `<хост>` можно опустить, если сервер уже выбран в меню. Меню и кнопки
+зависят от профиля: VPN-шлюзу не предлагается `/mailq`.
 
-## Menu UI
+## Профили
 
-Persistent reply keyboard sections:
-- **📬 Почта** → queue, errors, stats
-- **🖥 Серверы** → health, system, services
-- **🔐 Безопасность** → fail2ban, TLS
-- **📦 Бэкапы** → backup status
-- **⚙️ Обновления** → check + install
+| Профиль | Для чего | Проверок |
+|---|---|---|
+| `miab` | Mail-in-a-Box | 13 |
+| `generic` | Debian/Ubuntu | 12 |
+| `vpn` | WireGuard / OpenVPN | 6 |
+| `proxmox` | Proxmox VE | 7 |
 
-Section → host selection → action buttons.
+Новый профиль — это подкласс `BaseProfile` со своим `COMMANDS` и
+`SUPPORTED_CHECKS`, плюс строка в `profiles/__init__._REGISTRY`.
 
-## LLM Integration
+## LLM
+
+Опционален и по умолчанию выключен. Провайдеры: `anthropic`, `openai`,
+`openrouter`, `off`.
 
 ```yaml
 llm:
-  provider: "anthropic"           # anthropic | openai | openrouter | off
+  provider: "anthropic"
   api_key: "sk-ant-..."
-  model: "claude-haiku-4-5-20251001"
+  model: ""              # по умолчанию claude-haiku-4-5
+  dispatch_model: ""      # можно указать модель подешевле для выбора проверок
   summarize_commands: false
 ```
 
-**Rules:**
-- Never sends raw logs to LLM — only structured `CheckResult.details`
-- Inputs trimmed to 1200 chars per check
-- LLM only explains results after deterministic checks run
-- If LLM fails, bot still works (graceful degradation)
+Про стоимость:
 
-**Cheap models:** Haiku ~$0.00025/1K in, gpt-4o-mini ~$0.00015/1K in
+- Выбор проверок и объяснение — две коротких запроса к дешёвой модели.
+  Haiku 4.5 стоит $1 / $5 за миллион токенов вход/выход.
+- `summarize_commands: false` — обычные `/команды` не обращаются к модели
+  вовсе. Форматтер самодостаточен.
+- `dispatch_model` позволяет взять для маршрутизации модель дешевле, чем для
+  объяснений.
+- В модель уходят **только** `CheckResult.details` — структурированные данные.
+  Сырые логи не отправляются никогда; это закреплено тестом на построителе
+  запроса, а не комментарием.
+- Системный префикс и схема инструмента снабжены `cache_control` и неизменны
+  между запросами. У Haiku минимальный кэшируемый префикс — 4096 токенов, а наш
+  сейчас меньше, поэтому кэш пока не срабатывает: код готов, экономия появится
+  при росте каталога проверок. Фактические значения
+  `cache_read_input_tokens` пишутся в лог, так что это видно, а не гадается.
 
-## Security
+Если SDK не установлен или ключ пуст — бот пишет об этом в лог и продолжает
+работать без LLM.
 
-- Whitelist-only SSH (profile `COMMANDS` dict — no arbitrary execution)
-- Telegram user allowlist (`allowed_users` in config)
-- All mutating actions require inline button confirmation (60s TTL)
-- Key-based SSH only (no passwords)
-- Full SQLite audit log
+## Формат ответа
 
-## Extending LLM Providers
+Единый для всех команд и для ответов на свободный текст:
 
-```python
-# miab_sentry/llm/my_provider.py
-from .base import LLMProvider, build_explain_input, build_summarize_input
+```
+Здоровье — miab-prod
+Статус: ⚠️ Предупреждение
 
-class MyProvider(LLMProvider):
-    def explain(self, question, results, host) -> str: ...
-    def summarize(self, results) -> str: ...
+Сводка
+• отложено 27 писем; чаще всего: gmail.com 550 5.7.1
+• все 7 сервисов активны
+
+Находки
+mail_deferred
+• Отложено: 27
+• 19× host gmail.com said: 550 5.7.1 blocked
+
+Что делать
+• Проверить SPF/DKIM/DMARC для домена отправителя
+• Посмотреть /mail_errors_out — какие домены отказывают
+
+[Отложенные] [Ошибки исходящей] [☰ Меню]
 ```
 
-Register in `llm/__init__.py` factory — one `if` branch.
+Сырые логи не показываются. Кнопки — настоящие callback'и.
 
-## Testing
+## Разработка
 
 ```bash
-pip install -r requirements.txt
-pytest tests/ -v
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
 ```
 
-## What's Implemented
+265 тестов. Покрыты: валидация параметров и защита от инъекций, парсеры
+проверок (включая случаи, где отсутствие данных не должно читаться как «норма»),
+жизненный цикл подтверждений, авторизация Telegram и callback'ов,
+инвариант «сырые логи не уходят в LLM», согласованность реестра команд,
+экранирование MarkdownV2.
 
-- All 17 Telegram commands + /start
-- Inline menu UI with section/host/action navigation
-- Persistent reply keyboard
-- Follow-up action buttons after results
-- Action confirmation with TTL
-- Profiles: MIAB + Generic Linux (vpn/proxmox stubs exist for v2)
-- All check types: system, updates, services, mail queue/deferred/errors/stats, fail2ban, TLS, backup
-- Actions: restart, upgrade, reboot
-- LLM: Anthropic, OpenAI, OpenRouter, off
-- Audit log (SQLite)
-- Session: remembers last host per user
-- Tests: executor, profiles, checks, actions, formatting
-- Bootstrap + systemd unit
+Тесты не ходят по сети: SSH подменяется `FakeExecutor`, который резолвит
+команды по ключу whitelist — тест, назвавший несуществующую команду, падает.
 
-## V2 Roadmap
+## Что дальше
 
-- VPN profile + checks (WireGuard/OpenVPN) — stubs ready
-- Proxmox profile + checks — stubs ready
-- asyncssh for non-blocking SSH
-- Multi-host checks by tag
-- iRedMail + mailcow profiles
-- Persistent session (SQLite/Redis)
+- Проверки нескольких хостов сразу по тегу
+- `/audit` для чтения журнала из бота
+- Профили iRedMail и mailcow
+- Плановые проверки с уведомлением при ухудшении

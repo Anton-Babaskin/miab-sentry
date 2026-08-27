@@ -1,122 +1,158 @@
-"""Tests for response formatting and response policy compliance."""
+"""Response contract, MarkdownV2 safety, and the no-raw-output guarantee."""
+
+import re
+
 import pytest
-from datetime import datetime
 
 from miab_sentry.checks.base import CheckResult
 from miab_sentry.telegram.formatting import (
-    format_check_results,
+    STATUS_LABEL,
+    TELEGRAM_LIMIT,
+    esc,
     format_action_result,
-    format_hosts_list,
+    format_check_results,
     format_confirmation,
+    format_hosts,
 )
 
+SECRET = "Nov 14 03:21 postfix/smtp: PRIVATE LOG"
+# Characters Telegram requires escaping in MarkdownV2.
+SPECIALS = r"_*[]()~`>#+-=|{}.!"
 
-def _result(check_name, status, summary="ok", details=None) -> CheckResult:
-    return CheckResult(
-        host="test-host",
-        check_name=check_name,
-        status=status,
-        summary=summary,
-        details=details or {},
-        timestamp=datetime.utcnow(),
+
+def _r(**kw):
+    base = dict(host="miab-prod", check_name="mail_queue", status="ok",
+                summary="очередь пуста", details={"queued": 0})
+    base.update(kw)
+    return CheckResult(**base)
+
+
+def _unescaped_specials(text: str) -> list[str]:
+    """Find special characters not preceded by a backslash, ignoring code spans."""
+    without_code = re.sub(r"`[^`]*`", "", text)
+    without_code = re.sub(r"```.*?```", "", without_code, flags=re.S)
+    return [
+        ch for i, ch in enumerate(without_code)
+        if ch in SPECIALS and (i == 0 or without_code[i - 1] != "\\") and ch not in "*_`"
+    ]
+
+
+def test_raw_output_is_never_rendered():
+    text = format_check_results([_r(raw=SECRET)], "miab-prod")
+    assert SECRET not in text
+
+
+def test_response_follows_the_required_structure():
+    results = [_r(status="warning", summary="очередь растёт", details={"queued": 27})]
+    text = format_check_results(results, "miab-prod", title="Очередь")
+    assert text.startswith("*Очередь*")
+    assert "Статус:" in text
+    assert "*Сводка*" in text
+    assert "*Находки*" in text
+
+
+def test_status_labels_are_russian():
+    """The old formatter printed OK/Warning/Critical inside Russian output."""
+    for label in STATUS_LABEL.values():
+        assert re.search(r"[А-Яа-я]", label), label
+
+
+def test_worst_status_wins_the_headline():
+    results = [_r(status="ok"), _r(check_name="services", status="error", summary="упал")]
+    assert STATUS_LABEL["error"] in format_check_results(results, "h")
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "service_name_with_underscores",
+        "domain.with.dots",
+        "weird[brackets](parens)",
+        "minus-sign and + plus",
+        "back`tick",
+        "exclaim! hash# pipe|",
+    ],
+)
+def test_dynamic_values_are_escaped(hostile):
+    """A stray underscore used to make Telegram reject the entire message."""
+    text = format_check_results([_r(summary=hostile)], "h")
+    assert not _unescaped_specials(text), f"unescaped specials for {hostile!r}"
+
+
+def test_next_step_hints_containing_commands_are_escaped():
+    """The hints mention /mail_errors_out, which is invalid MarkdownV2 raw."""
+    results = [_r(check_name="mail_deferred", status="warning", summary="отложено",
+                  details={"deferred": 5, "top_reasons": []})]
+    text = format_check_results(results, "h")
+    assert "/mail\\_errors\\_out" in text
+
+
+def test_stats_data_reaches_the_operator():
+    """These checks computed data that the old formatter silently discarded."""
+    results = [
+        _r(
+            check_name="stats_senders",
+            summary="всего 49",
+            details={"top_senders": [{"name": "a@example.com", "count": 42}], "total": 49},
+        )
+    ]
+    text = format_check_results(results, "h")
+    assert "a@example\\.com" in text and "42" in text
+
+
+def test_output_is_capped_below_the_telegram_limit():
+    results = [
+        _r(
+            check_name="services",
+            status="error",
+            summary="x" * 200,
+            details={
+                "active": 0, "total": 60,
+                "inactive": [f"unit-{i}" for i in range(60)],
+                "states": {f"unit-{i}": "failed" for i in range(60)},
+                "restarts": {},
+            },
+        )
+        for _ in range(12)
+    ]
+    text = format_check_results(results, "h")
+    assert len(text) < TELEGRAM_LIMIT
+
+
+def test_empty_results_render_unknown_not_ok():
+    text = format_check_results([], "h")
+    assert STATUS_LABEL["unknown"] in text
+
+
+def test_every_check_renders_something():
+    """No check may produce a bare status line with no body."""
+    from miab_sentry.checks import ALL_CHECKS
+
+    for name in ALL_CHECKS:
+        text = format_check_results(
+            [_r(check_name=name, summary="итог", details={})], "h"
+        )
+        assert "*Находки*" in text, name
+
+
+def test_action_result_shows_summary_and_details():
+    result = CheckResult(
+        host="h", check_name="restart_service", status="ok",
+        summary="сервис postfix перезапущен", details={"service": "postfix", "state": "active"},
     )
+    text = format_action_result(result, title="Перезапуск")
+    assert "postfix" in text and "*Сводка*" in text
 
 
-class TestFormatCheckResults:
-    def test_ok_status(self):
-        results = [_result("system", "ok", "система в норме")]
-        text = format_check_results(results, "myhost")
-        assert "myhost" in text
-        assert "✅" in text
-        assert "OK" in text
-
-    def test_warning_status(self):
-        results = [_result("updates", "warning", "доступно 5 обновлений",
-                           details={"total": 5, "security": 2, "packages": []})]
-        text = format_check_results(results, "myhost")
-        assert "⚠️" in text
-        assert "Warning" in text
-
-    def test_error_status(self):
-        results = [_result("services", "error", "сервисы не активны: postfix",
-                           details={"down": ["postfix"], "statuses": {}, "total": 1})]
-        text = format_check_results(results, "myhost")
-        assert "🔴" in text
-        assert "Critical" in text
-
-    def test_worst_status_wins(self):
-        results = [
-            _result("system", "ok"),
-            _result("services", "error", "постфикс упал", details={"down": ["postfix"], "statuses": {}, "total": 1}),
-            _result("mail_queue", "warning"),
-        ]
-        text = format_check_results(results, "myhost")
-        assert "🔴" in text
-
-    def test_no_raw_logs_in_output(self):
-        results = [
-            CheckResult(
-                host="test",
-                check_name="system",
-                status="ok",
-                summary="ok",
-                details={},
-                raw="SENSITIVE LOG DATA nobody should see in summary",
-                timestamp=datetime.utcnow(),
-            )
-        ]
-        text = format_check_results(results, "test")
-        assert "SENSITIVE LOG DATA" not in text
-
-    def test_llm_summary_appears(self):
-        results = [_result("system", "warning", "нагрузка высокая")]
-        text = format_check_results(results, "host", llm_summary="Высокая нагрузка связана с индексацией.")
-        assert "AI" in text
-        assert "индексацией" in text
-
-    def test_reboot_required_finding(self):
-        results = [_result("system", "warning", "требуется перезагрузка",
-                           details={"reboot_required": True, "load_1m": 0.5, "disk_issues": []})]
-        text = format_check_results(results, "host")
-        assert "перезагрузка" in text.lower()
-
-    def test_disk_finding(self):
-        results = [_result("system", "error", "диск / 97%",
-                           details={"disk_issues": [{"mount": "/", "pct": 97}],
-                                    "reboot_required": False, "load_1m": 0.1})]
-        text = format_check_results(results, "host")
-        assert "97" in text
-
-    def test_steps_suggested_on_updates(self):
-        results = [_result("updates", "ok", "5 обновлений",
-                           details={"total": 5, "security": 0, "packages": []})]
-        text = format_check_results(results, "host")
-        assert "upgrade" in text.lower() or "обновлени" in text.lower()
+def test_confirmation_names_the_action_and_ttl():
+    text = format_confirmation("перезагрузка хоста miab-prod", 120)
+    assert "miab\\-prod" in text and "120" in text
 
 
-class TestFormatConfirmation:
-    def test_contains_host_and_action(self):
-        text = format_confirmation("restart_service", {"service": "postfix"}, "prod-server")
-        assert "prod-server" in text
-        assert "postfix" in text
-        assert "Подтвердите" in text
-
-    def test_reboot_confirmation(self):
-        text = format_confirmation("reboot", {}, "prod-server")
-        assert "перезагрузить" in text
+def test_host_list_renders_profile_and_tags(inventory):
+    text = format_hosts(inventory.hosts)
+    assert "miab\\-prod" in text and "miab" in text
 
 
-class TestFormatHostsList:
-    def test_empty_inventory(self):
-        text = format_hosts_list([])
-        assert "пуст" in text.lower()
-
-    def test_lists_all_hosts(self):
-        from miab_sentry.config import InventoryHost
-        hosts = [
-            InventoryHost(alias="srv1", host="1.2.3.4", user="root", key_path="/key"),
-            InventoryHost(alias="srv2", host="5.6.7.8", user="admin", key_path="/key2"),
-        ]
-        text = format_hosts_list(hosts)
-        assert "srv1" in text
-        assert "srv2" in text
+def test_esc_leaves_plain_text_alone():
+    assert esc("простой текст") == "простой текст"

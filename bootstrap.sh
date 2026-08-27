@@ -1,105 +1,154 @@
 #!/usr/bin/env bash
-# miab-sentry bootstrap script
-# Run as root on the control node (separate VPS, not the mail server).
+#
+# Install miab-sentry as a systemd service on Debian/Ubuntu.
+# Usage: sudo bash bootstrap.sh
 set -euo pipefail
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error() { echo -e "${RED}[ERR]${NC}  $*"; exit 1; }
-
-INSTALL_DIR="${INSTALL_DIR:-/opt/miab-sentry}"
+INSTALL_DIR=/opt/miab-sentry
+SERVICE_USER=miabsentry
 VENV_DIR="$INSTALL_DIR/.venv"
-SERVICE_USER="${SERVICE_USER:-miabsentry}"
-PYTHON="${PYTHON:-python3.12}"
+UNIT=/etc/systemd/system/miab-sentry.service
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# ── Prerequisites ─────────────────────────────────────────────────────────────
-info "Checking Python 3.12+"
-command -v "$PYTHON" >/dev/null 2>&1 || error "Python 3.12+ not found. Install it first."
-$PYTHON -c "import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)" \
-    || error "Python 3.12+ required."
+error() { echo "ERROR: $*" >&2; exit 1; }
+info()  { echo "==> $*"; }
 
-command -v ssh-keygen >/dev/null 2>&1 || apt-get install -y openssh-client
+[[ $EUID -eq 0 ]] || error "run with sudo"
 
-# ── Create user ───────────────────────────────────────────────────────────────
-if ! id "$SERVICE_USER" &>/dev/null; then
-    info "Creating service user: $SERVICE_USER"
-    useradd --system --shell /bin/false --home "$INSTALL_DIR" --create-home "$SERVICE_USER"
+# Refuse to copy a directory into itself.
+[[ "$SRC_DIR" != "$INSTALL_DIR" ]] || error \
+  "run this from the source checkout, not from $INSTALL_DIR"
+
+# ── interpreter ─────────────────────────────────────────────────────────────
+# 3.10 is the real floor (PEP 604 unions at runtime). The previous script
+# demanded 3.12, which blocked stock Debian 12 and Ubuntu 22.04 for no reason.
+PYTHON=""
+for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)'; then
+      PYTHON="$candidate"; break
+    fi
+  fi
+done
+[[ -n "$PYTHON" ]] || error "need Python 3.10 or newer"
+info "using $PYTHON ($("$PYTHON" --version))"
+
+# `python3 -m venv` fails with a confusing ensurepip error without this package.
+if ! "$PYTHON" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+  info "installing python venv support"
+  apt-get update -qq
+  apt-get install -y "${PYTHON}-venv" || apt-get install -y python3-venv \
+    || error "install the venv package for $PYTHON and re-run"
+fi
+command -v ssh-keygen >/dev/null 2>&1 || { apt-get update -qq; apt-get install -y openssh-client; }
+command -v rsync >/dev/null 2>&1 || { apt-get update -qq; apt-get install -y rsync; }
+
+# ── service account ─────────────────────────────────────────────────────────
+if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+  info "creating user $SERVICE_USER"
+  useradd --system --create-home --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
-# ── Install project ───────────────────────────────────────────────────────────
-info "Installing to $INSTALL_DIR"
+# ── code ────────────────────────────────────────────────────────────────────
+info "installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"/{data,logs}
-
-cp -r . "$INSTALL_DIR/"
+# rsync with excludes, not `cp -r .`: that copied .git and __pycache__, and
+# clobbered a deployed config.yaml (with its token) on every re-run.
+rsync -a --delete \
+  --exclude '.git' --exclude '__pycache__' --exclude '.venv' \
+  --exclude 'config.yaml' --exclude 'inventory.yaml' \
+  --exclude 'data' --exclude 'logs' --exclude '*.pyc' \
+  "$SRC_DIR/" "$INSTALL_DIR/"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 
-info "Creating Python virtualenv"
+info "creating virtualenv"
 sudo -u "$SERVICE_USER" "$PYTHON" -m venv "$VENV_DIR"
-sudo -u "$SERVICE_USER" "$VENV_DIR/bin/pip" install -q --upgrade pip
-sudo -u "$SERVICE_USER" "$VENV_DIR/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+sudo -u "$SERVICE_USER" "$VENV_DIR/bin/pip" install --quiet --upgrade pip
+sudo -u "$SERVICE_USER" "$VENV_DIR/bin/pip" install --quiet -r "$INSTALL_DIR/requirements.txt"
 
-# ── SSH key ───────────────────────────────────────────────────────────────────
-SSH_KEY="$INSTALL_DIR/.ssh/id_ed25519"
-if [ ! -f "$SSH_KEY" ]; then
-    info "Generating SSH key for miab-sentry"
-    sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/.ssh"
-    sudo -u "$SERVICE_USER" ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -C "miab-sentry@$(hostname)"
-    chmod 700 "$INSTALL_DIR/.ssh"
-    chmod 600 "$SSH_KEY"
-    info "Public key (add to authorized_keys on each mail server):"
-    cat "${SSH_KEY}.pub"
+# ── SSH key ─────────────────────────────────────────────────────────────────
+KEY="$INSTALL_DIR/.ssh/id_ed25519"
+if [[ ! -f "$KEY" ]]; then
+  info "generating SSH key"
+  sudo -u "$SERVICE_USER" mkdir -p "$INSTALL_DIR/.ssh"
+  sudo -u "$SERVICE_USER" chmod 700 "$INSTALL_DIR/.ssh"
+  sudo -u "$SERVICE_USER" ssh-keygen -t ed25519 -N "" -C "miab-sentry" -f "$KEY" >/dev/null
 fi
 
-# ── Config ────────────────────────────────────────────────────────────────────
-if [ ! -f "$INSTALL_DIR/config.yaml" ]; then
-    warn "config.yaml not found — copying example"
-    cp "$INSTALL_DIR/config.yaml.example" "$INSTALL_DIR/config.yaml"
-    warn "Edit $INSTALL_DIR/config.yaml before starting the service!"
-fi
+# ── config ──────────────────────────────────────────────────────────────────
+# These hold the bot token, LLM API key and server list. The previous script
+# left them root-owned and world-readable.
+for name in config inventory; do
+  target="$INSTALL_DIR/$name.yaml"
+  if [[ ! -f "$target" ]]; then
+    cp "$INSTALL_DIR/$name.yaml.example" "$target"
+    info "created $target from the example"
+  fi
+  chown "$SERVICE_USER:$SERVICE_USER" "$target"
+  chmod 600 "$target"
+done
 
-if [ ! -f "$INSTALL_DIR/inventory.yaml" ]; then
-    warn "inventory.yaml not found — copying example"
-    cp "$INSTALL_DIR/inventory.yaml.example" "$INSTALL_DIR/inventory.yaml"
-    warn "Edit $INSTALL_DIR/inventory.yaml to add your servers!"
-fi
-
-# ── Systemd unit ─────────────────────────────────────────────────────────────
-UNIT_FILE="/etc/systemd/system/miab-sentry.service"
-info "Writing systemd unit: $UNIT_FILE"
-
-cat > "$UNIT_FILE" <<EOF
+# ── systemd ─────────────────────────────────────────────────────────────────
+info "writing $UNIT"
+cat > "$UNIT" <<UNITEOF
 [Unit]
-Description=miab-sentry MailOps Telegram Agent
-After=network.target
+Description=miab-sentry Telegram MailOps agent
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=$SERVICE_USER
+Group=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$VENV_DIR/bin/python -m miab_sentry.main \\
-    --config $INSTALL_DIR/config.yaml \\
-    --inventory $INSTALL_DIR/inventory.yaml
+ExecStart=$VENV_DIR/bin/python -m miab_sentry.main --config $INSTALL_DIR/config.yaml --inventory $INSTALL_DIR/inventory.yaml
 Restart=on-failure
 RestartSec=10
-StandardOutput=journal
-StandardError=journal
+
+# This service holds SSH keys to production mail servers; give it as little
+# of the host as it can work with.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$INSTALL_DIR/data $INSTALL_DIR/logs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
-EOF
+UNITEOF
 
 systemctl daemon-reload
-systemctl enable miab-sentry
+systemctl enable miab-sentry >/dev/null
 
-info ""
-info "Bootstrap complete!"
-info ""
-info "Next steps:"
-info "  1. Edit $INSTALL_DIR/config.yaml  (Telegram token, allowed users, LLM)"
-info "  2. Edit $INSTALL_DIR/inventory.yaml  (add your mail servers)"
-info "  3. Add the SSH public key to each mail server's authorized_keys"
-info "  4. Test connectivity: ssh -i $SSH_KEY <user>@<mail-server>"
-info "  5. Validate config: sudo -u $SERVICE_USER $VENV_DIR/bin/python -m miab_sentry.main --dry-run"
-info "  6. Start the bot: systemctl start miab-sentry"
-info "  7. Check logs:     journalctl -fu miab-sentry"
+cat <<DONE
+
+Installed. Next steps:
+
+  1. Edit $INSTALL_DIR/config.yaml
+       - telegram.token       (from @BotFather)
+       - telegram.allowed_users  (your Telegram id, from @userinfobot)
+
+  2. Edit $INSTALL_DIR/inventory.yaml with your servers.
+
+  3. Authorise this key on each managed server:
+
+$(cat "$KEY.pub")
+
+  4. Trust each host's SSH key (strict checking is on by default):
+       sudo -u $SERVICE_USER ssh-keyscan -H <host> >> $INSTALL_DIR/.ssh/known_hosts
+
+  5. Validate, then start:
+       sudo -u $SERVICE_USER $VENV_DIR/bin/python -m miab_sentry.main \\
+            --config $INSTALL_DIR/config.yaml \\
+            --inventory $INSTALL_DIR/inventory.yaml --dry-run
+       sudo systemctl start miab-sentry
+       sudo journalctl -u miab-sentry -f
+
+DONE

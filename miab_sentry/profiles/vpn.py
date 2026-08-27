@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from miab_sentry.profiles.base import CommandSpec
 from miab_sentry.profiles.generic import GenericLinuxProfile
-from miab_sentry.ssh.params import COUNT, IDENT, IFACE
+from miab_sentry.ssh.params import COUNT, IFACE
 
 S = CommandSpec
 

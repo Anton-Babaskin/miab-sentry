@@ -11,7 +11,7 @@ callback handler, and a hand-written help string -- which drifted apart.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 

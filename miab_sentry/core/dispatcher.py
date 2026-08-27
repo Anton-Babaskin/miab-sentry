@@ -8,7 +8,6 @@ failed reboot left no trace and the operator saw a spinner forever.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Optional

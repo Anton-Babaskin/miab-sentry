@@ -1,85 +1,55 @@
-"""Tests for SSHExecutor whitelist enforcement (no real SSH needed)."""
+"""Executor gating. The transport itself is asyncssh's concern, not ours."""
+
 import pytest
-from unittest.mock import MagicMock, patch
 
-from miab_sentry.ssh.executor import SSHExecutor, CommandNotAllowed, SSHResult
-from miab_sentry.profiles.generic import GenericLinuxProfile
+from miab_sentry.profiles import get_profile
 from miab_sentry.profiles.base import CommandKeyError
-from miab_sentry.config import InventoryHost, SSHConfig
+from miab_sentry.ssh.executor import CommandNotAllowed, SSHExecutor
+from miab_sentry.ssh.params import ParamValidationError
 
 
-def _make_host() -> InventoryHost:
-    return InventoryHost(
-        alias="test",
-        host="127.0.0.1",
-        port=22,
-        user="root",
-        key_path="/tmp/key",
-        profile="generic",
-    )
+@pytest.fixture
+def executor(miab_host, config):
+    return SSHExecutor(miab_host, config.ssh)
 
 
-def _make_config() -> SSHConfig:
-    return SSHConfig(connect_timeout=5, command_timeout=10, strict_host_key_checking=False)
+async def test_unknown_command_key_never_connects(executor, miab_profile):
+    """Validation happens before any network activity."""
+    with pytest.raises(CommandKeyError):
+        await executor.run_check("rm_rf_slash", miab_profile)
+    assert executor._conn is None
 
 
-class TestProfileWhitelist:
-    def test_render_known_key(self):
-        profile = GenericLinuxProfile()
-        cmd = profile.render("uptime")
-        assert cmd == "uptime"
-
-    def test_render_unknown_key_raises(self):
-        profile = GenericLinuxProfile()
-        with pytest.raises(CommandKeyError):
-            profile.render("rm_rf_everything")
-
-    def test_render_with_substitution(self):
-        profile = GenericLinuxProfile()
-        cmd = profile.render("service_status", service="postfix")
-        assert "postfix" in cmd
-        assert "$service" not in cmd
-
-    def test_can_restart_allowed(self):
-        profile = GenericLinuxProfile()
-        assert profile.can_restart("postfix") is True
-
-    def test_can_restart_denied(self):
-        profile = GenericLinuxProfile()
-        assert profile.can_restart("sshd") is False
+async def test_mutating_command_is_refused_on_the_check_path(executor, miab_profile):
+    """reboot_host must not be reachable except through a confirmed action."""
+    with pytest.raises(CommandNotAllowed):
+        await executor.run_check("reboot_host", miab_profile)
+    with pytest.raises(CommandNotAllowed):
+        await executor.run_check("install_updates", miab_profile)
+    with pytest.raises(CommandNotAllowed):
+        await executor.run_check("restart_service", miab_profile, service="postfix")
+    assert executor._conn is None
 
 
-class TestSSHExecutorMocked:
-    @patch("paramiko.SSHClient")
-    def test_run_check_calls_profile_render(self, mock_ssh_cls):
-        mock_client = MagicMock()
-        mock_ssh_cls.return_value = mock_client
+async def test_bad_parameter_never_connects(executor, miab_profile):
+    with pytest.raises(ParamValidationError):
+        await executor.run_check("service_status", miab_profile, service="postfix; reboot")
+    assert executor._conn is None
 
-        stdout_mock = MagicMock()
-        stdout_mock.read.return_value = b"up 5 days"
-        stdout_mock.channel.recv_exit_status.return_value = 0
-        stderr_mock = MagicMock()
-        stderr_mock.read.return_value = b""
 
-        mock_client.exec_command.return_value = (None, stdout_mock, stderr_mock)
+def test_every_mutating_command_has_an_action():
+    """A mutating whitelist entry with no action class is unreachable by design
+    -- or worse, reachable with no confirmation. Neither should exist."""
+    from miab_sentry.actions import ALL_ACTIONS
 
-        host = _make_host()
-        config = _make_config()
-        profile = GenericLinuxProfile()
+    for name in ("generic", "miab", "vpn", "proxmox"):
+        profile = get_profile(name)
+        for key, spec in profile.COMMANDS.items():
+            if spec.mutating:
+                assert key in ALL_ACTIONS, f"{name}.{key} mutates but has no action class"
 
-        executor = SSHExecutor(host, config)
-        executor._client = mock_client  # bypass connect
 
-        result = executor.run_check("uptime", profile)
-        assert result.stdout == "up 5 days"
-        assert result.exit_code == 0
-
-    def test_unknown_key_raises_before_ssh(self):
-        host = _make_host()
-        config = _make_config()
-        profile = GenericLinuxProfile()
-
-        executor = SSHExecutor(host, config)
-        # No SSH connection should be established for invalid key
-        with pytest.raises(CommandKeyError):
-            executor.run_check("__nonexistent__", profile)
+def test_action_timeouts_exceed_check_timeouts(config):
+    """apt upgrade under the 30s check timeout always 'failed' while still running."""
+    profile = get_profile("generic")
+    assert profile.timeout_for("install_updates") > config.ssh.command_timeout

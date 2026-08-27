@@ -17,7 +17,6 @@ from typing import Awaitable, Callable, Optional
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import (
-    Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -27,7 +26,7 @@ from telegram.ext import (
 
 from miab_sentry.actions import ConfirmOutcome, PendingActionStore
 from miab_sentry.core.dispatcher import Actor, CheckRun, Dispatcher
-from miab_sentry.core.registry import ROUTES, RouteKind, resolve
+from miab_sentry.core.registry import ROUTES, RouteKind
 from miab_sentry.profiles import UnknownProfileError, get_profile
 from miab_sentry.telegram import formatting as fmt
 from miab_sentry.telegram import keyboards as kb
