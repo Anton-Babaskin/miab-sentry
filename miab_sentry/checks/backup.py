@@ -1,83 +1,86 @@
+"""Backup freshness."""
+
 from __future__ import annotations
 
-import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from .base import BaseCheck, CheckResult
+from miab_sentry.checks.base import BaseCheck, CheckResult
+from miab_sentry.checks.parsing import human_bytes, last_int, to_float
 
 if TYPE_CHECKING:
-    from miab_sentry.ssh.executor import SSHExecutor
     from miab_sentry.profiles.base import BaseProfile
+    from miab_sentry.ssh.executor import SSHExecutor
 
-STALE_WARN_HOURS = 24
-STALE_ERROR_HOURS = 48
+WARN_HOURS = 36
+CRIT_HOURS = 96
+
+
+def _default_backup_path(profile: "BaseProfile") -> str:
+    return getattr(profile, "DEFAULT_BACKUP_PATH", "/var/backups")
 
 
 class BackupCheck(BaseCheck):
     NAME = "backup"
-    DESCRIPTION = "Backup freshness: last backup mtime vs current time"
+    TITLE = "Бэкапы"
+    DESCRIPTION = (
+        "Свежесть резервных копий: когда был создан последний файл бэкапа, "
+        "сколько их и какой общий объём."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        host_info = executor.host_info
+        path = executor.host_info.extra.backup_path or _default_backup_path(profile)
 
-        from miab_sentry.profiles.miab import MIABProfile
-        if isinstance(profile, MIABProfile):
-            default_path = MIABProfile.DEFAULT_BACKUP_PATH
-        else:
-            default_path = "/var/backups"
+        present = await executor.run_check("backup_present", profile, backup_path=path)
+        if "YES" not in present.stdout:
+            return self._error(host, f"каталог бэкапов не найден: {path}")
 
-        backup_path = host_info.extra.get("backup_path", default_path)
+        # The newest *file inside* the directory. Using the directory's own
+        # mtime (as the previous version did) reports "fresh" even when every
+        # backup inside has been failing for weeks.
+        newest_r = await executor.run_check("backup_newest", profile, backup_path=path)
+        newest = self._parse_newest(newest_r.stdout)
+        if newest is None:
+            return self._error(host, f"в {path} нет ни одного файла бэкапа", {"path": path})
 
-        try:
-            stat_r = executor.run_check("backup_stat", profile, backup_path=backup_path)
-            ls_r = executor.run_check("backup_ls", profile, backup_path=backup_path)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
+        mtime, filename = newest
+        age_hours = (datetime.now(timezone.utc) - mtime).total_seconds() / 3600
 
-        if "missing" in stat_r.stdout or not stat_r.stdout.strip():
-            return CheckResult(
-                host=host,
-                check_name=self.NAME,
-                status="error",
-                summary=f"бэкап не найден в {backup_path}",
-                details={"backup_path": backup_path, "found": False},
-            )
+        count_r = await executor.run_check("backup_count", profile, backup_path=path)
+        size_r = await executor.run_check("backup_size", profile, backup_path=path)
 
-        mtime_epoch, age_hours, status, summary = self._evaluate(stat_r.stdout)
+        details = {
+            "path": path,
+            "newest_file": filename,
+            "newest_at": mtime.isoformat(),
+            "age_hours": round(age_hours, 1),
+            "file_count": last_int(count_r.stdout),
+            "total_size": human_bytes(last_int(size_r.stdout)),
+        }
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={
-                "backup_path": backup_path,
-                "found": True,
-                "age_hours": age_hours,
-                "recent_files": ls_r.stdout[:800],
-            },
-            raw=ls_r.stdout[:800],
-        )
-
-    def _evaluate(self, stat_out: str) -> tuple:
-        parts = stat_out.strip().split(None, 1)
-        try:
-            mtime = int(parts[0])
-        except (ValueError, IndexError):
-            return None, None, "unknown", "не удалось разобрать дату бэкапа"
-
-        now = int(time.time())
-        age_hours = (now - mtime) / 3600
-
-        if age_hours > STALE_ERROR_HOURS:
+        if age_hours >= CRIT_HOURS:
             status = "error"
-            summary = f"бэкап устарел: последний {int(age_hours)} ч назад"
-        elif age_hours > STALE_WARN_HOURS:
+            summary = f"последний бэкап {round(age_hours / 24)} дн. назад"
+        elif age_hours >= WARN_HOURS:
             status = "warning"
-            summary = f"бэкап не обновлялся {int(age_hours)} ч"
+            summary = f"последний бэкап {round(age_hours)} ч. назад"
         else:
             status = "ok"
-            summary = f"бэкап свежий: {int(age_hours)} ч назад"
+            summary = f"свежий бэкап, {round(age_hours)} ч. назад, всего {details['total_size']}"
 
-        return mtime, round(age_hours, 1), status, summary
+        return self._result(host, status, summary, details)
+
+    @staticmethod
+    def _parse_newest(text: str):
+        """`find -printf '%T@ %p\\n' | sort -rn | head -1` -> '1699999999.12 /path/f'."""
+        line = (text or "").strip().splitlines()
+        if not line:
+            return None
+        parts = line[0].split(None, 1)
+        if len(parts) != 2:
+            return None
+        ts = to_float(parts[0])
+        if ts is None:
+            return None
+        return datetime.fromtimestamp(ts, tz=timezone.utc), parts[1].strip()

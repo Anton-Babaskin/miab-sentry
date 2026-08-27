@@ -1,61 +1,85 @@
+"""Pending APT updates, with security updates called out separately."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .base import BaseCheck, CheckResult
+from miab_sentry.checks.base import BaseCheck, CheckResult
 
 if TYPE_CHECKING:
-    from miab_sentry.ssh.executor import SSHExecutor
     from miab_sentry.profiles.base import BaseProfile
+    from miab_sentry.ssh.executor import SSHExecutor
+
+# Enough pending updates to be worth an operator's attention even when none
+# are security fixes.
+MANY_UPDATES = 40
 
 
 class UpdatesCheck(BaseCheck):
     NAME = "updates"
-    DESCRIPTION = "Available package updates, including security updates count"
+    TITLE = "Обновления"
+    DESCRIPTION = (
+        "Количество доступных обновлений пакетов и сколько из них "
+        "относятся к безопасности; требуется ли перезагрузка."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            count_r = executor.run_check("updates_count", profile)
-            sec_r = executor.run_check("security_updates_count", profile)
-            list_r = executor.run_check("updates_list", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
 
-        total = self._parse_int(count_r.stdout)
-        security = self._parse_int(sec_r.stdout)
+        all_r = await executor.run_check("updates_list", profile)
+        # `grep` exits 1 when nothing matched, which here legitimately means
+        # "no updates" - so an empty result with exit 1 is success, not failure.
+        if all_r.exit_code not in (0, 1):
+            return self._unknown(
+                host,
+                "не удалось получить список обновлений (apt недоступен?)",
+                {"exit_code": all_r.exit_code},
+            )
 
-        if total == 0:
-            status = "ok"
-            summary = "обновлений нет"
-        elif security > 0:
+        packages = self._parse_packages(all_r.stdout)
+        sec_r = await executor.run_check("security_updates", profile)
+        security = self._parse_packages(sec_r.stdout)
+
+        reboot_r = await executor.run_check("reboot_required", profile)
+        reboot_required = "REBOOT_REQUIRED" in reboot_r.stdout
+
+        details = {
+            "total": len(packages),
+            "security": len(security),
+            "security_packages": security[:15],
+            "packages": packages[:25],
+            "reboot_required": reboot_required,
+        }
+
+        if security:
             status = "warning"
-            summary = f"доступно {total} обновлений, из них {security} security"
+            summary = f"{len(security)} обновлений безопасности из {len(packages)}"
+        elif len(packages) >= MANY_UPDATES:
+            status = "warning"
+            summary = f"{len(packages)} обновлений накопилось"
+        elif packages:
+            status = "ok"
+            summary = f"{len(packages)} обновлений, среди них нет security"
         else:
             status = "ok"
-            summary = f"доступно {total} обновлений (без security)"
+            summary = "система обновлена"
 
-        packages = [
-            line.split("/")[0]
-            for line in list_r.stdout.strip().splitlines()
-            if line and not line.startswith("Listing")
-        ][:20]
+        if reboot_required:
+            summary += "; требуется перезагрузка"
+            if status == "ok":
+                status = "warning"
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={
-                "total": total,
-                "security": security,
-                "packages": packages,
-            },
-            raw=list_r.stdout[:2000],
-        )
+        return self._result(host, status, summary, details, all_r.stdout)
 
-    def _parse_int(self, text: str) -> int:
-        try:
-            return int(text.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            return 0
+    @staticmethod
+    def _parse_packages(text: str) -> list[str]:
+        """Lines look like: 'Inst libfoo [1.0] (1.1 Origin:Suite [amd64])'."""
+        names = []
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line.startswith("Inst "):
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                names.append(parts[1])
+        return names

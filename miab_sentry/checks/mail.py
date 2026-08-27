@@ -1,304 +1,283 @@
+"""Mail queue, delivery errors, and sender/recipient statistics."""
+
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import TYPE_CHECKING
 
-from .base import BaseCheck, CheckResult
+from miab_sentry.checks.base import BaseCheck, CheckResult
+from miab_sentry.checks.parsing import first_int, last_int
 
 if TYPE_CHECKING:
-    from miab_sentry.ssh.executor import SSHExecutor
     from miab_sentry.profiles.base import BaseProfile
+    from miab_sentry.ssh.executor import SSHExecutor
+
+QUEUE_WARN = 50
+QUEUE_CRIT = 500
+DEFERRED_WARN = 20
+DEFERRED_CRIT = 200
+LOG_LINES = 400
+TOP_N = 10
+
+_SMTP_CODE_RE = re.compile(r"\b([45]\d\d)[ -]")
+_ENHANCED_RE = re.compile(r"\b([45]\.\d{1,3}\.\d{1,3})\b")
+_TO_DOMAIN_RE = re.compile(r"to=<[^@>]*@([^>]+)>")
+_RELAY_RE = re.compile(r"relay=([^,\s]+)")
+
+
+async def _postfix_present(executor, profile) -> bool:
+    r = await executor.run_check("postfix_present", profile)
+    return "YES" in r.stdout
 
 
 class MailQueueCheck(BaseCheck):
     NAME = "mail_queue"
-    DESCRIPTION = "Total mail queue size (active + deferred)"
+    TITLE = "Почтовая очередь"
+    DESCRIPTION = (
+        "Общий размер очереди Postfix: сколько писем ожидает отправки "
+        "и не растёт ли очередь."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            count_r = executor.run_check("mailq_count", profile)
-            deferred_r = executor.run_check("mailq_deferred_count", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
+        if not await _postfix_present(executor, profile):
+            # Previously an absent postfix produced empty output, parsed to 0,
+            # and was reported as "queue is empty, OK".
+            return self._unknown(host, "postfix не установлен или postqueue недоступен")
 
-        total = self._parse_queue_total(count_r.stdout)
-        deferred = self._parse_int(deferred_r.stdout)
+        r = await executor.run_check("mailq_summary", profile)
+        text = r.stdout.strip()
+        if not text:
+            return self._unknown(host, "postqueue не вернул данных")
 
-        if total == 0:
-            status, summary = "ok", "очередь пуста"
-        elif deferred > 20:
-            status = "warning"
-            summary = f"в очереди {total} писем, отложено {deferred}"
-        elif total > 100:
-            status = "warning"
-            summary = f"очередь растёт: {total} писем"
+        if "Mail queue is empty" in text:
+            count = 0
         else:
-            status = "ok"
-            summary = f"очередь: {total} писем, отложено {deferred}"
+            # Summary line: '-- 42 Kbytes in 7 Requests.'
+            m = re.search(r"in (\d+) Request", text)
+            count = int(m.group(1)) if m else (first_int(text) or 0)
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={"total": total, "deferred": deferred},
-        )
-
-    def _parse_queue_total(self, text: str) -> int:
-        m = re.search(r"(\d+)\s+Request", text)
-        if m:
-            return int(m.group(1))
-        if "Mail queue is empty" in text or "is empty" in text.lower():
-            return 0
-        return self._parse_int(text)
-
-    def _parse_int(self, text: str) -> int:
-        for line in reversed(text.strip().splitlines()):
-            try:
-                return int(line.strip())
-            except ValueError:
-                continue
-        return 0
+        details = {"queued": count, "summary_line": text}
+        if count >= QUEUE_CRIT:
+            status, summary = "error", f"очередь {count} писем — доставка встала"
+        elif count >= QUEUE_WARN:
+            status, summary = "warning", f"очередь растёт: {count} писем"
+        elif count:
+            status, summary = "ok", f"в очереди {count} писем"
+        else:
+            status, summary = "ok", "очередь пуста"
+        return self._result(host, status, summary, details, r.stdout)
 
 
 class MailDeferredCheck(BaseCheck):
     NAME = "mail_deferred"
-    DESCRIPTION = "Deferred mail queue: count and top rejection reasons"
+    TITLE = "Отложенные письма"
+    DESCRIPTION = (
+        "Письма в deferred-очереди Postfix и причины, по которым "
+        "принимающие серверы их отклоняют."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            count_r = executor.run_check("mailq_deferred_count", profile)
-            list_r = executor.run_check("mailq_deferred_list", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
+        if not await _postfix_present(executor, profile):
+            return self._unknown(host, "postfix не установлен")
 
-        count = self._parse_int(count_r.stdout)
-        reasons = self._extract_reasons(list_r.stdout)
+        # Counted from the deferred spool directory. The previous
+        # implementation ran `grep -c '^!'` over postqueue output, but postfix
+        # appends '!' to the queue ID for *held* mail, so it always read zero.
+        count_r = await executor.run_check("mailq_deferred_count", profile)
+        count = last_int(count_r.stdout)
+        if count is None:
+            return self._unknown(host, "не удалось прочитать deferred-очередь")
+
+        reasons_r = await executor.run_check("mailq_deferred_reasons", profile, limit=60)
+        reasons = self._parse_reasons(reasons_r.stdout)
+
+        details = {
+            "deferred": count,
+            "top_reasons": [{"reason": t, "count": c} for t, c in reasons[:TOP_N]],
+        }
+
+        if count >= DEFERRED_CRIT:
+            status = "error"
+        elif count >= DEFERRED_WARN:
+            status = "warning"
+        else:
+            status = "ok"
 
         if count == 0:
-            status, summary = "ok", "отложенных писем нет"
-        elif count > 50:
-            status = "error"
-            summary = f"критически много отложенных писем: {count}"
+            summary = "отложенных писем нет"
         else:
-            status = "warning"
-            summary = f"отложено {count} писем"
+            top = f"; чаще всего: {reasons[0][0]}" if reasons else ""
+            summary = f"отложено {count} писем{top}"
+        return self._result(host, status, summary, details, reasons_r.stdout)
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={"count": count, "top_reasons": reasons},
-            raw=list_r.stdout[:2000],
-        )
-
-    def _parse_int(self, text: str) -> int:
-        for line in reversed(text.strip().splitlines()):
-            try:
-                return int(line.strip())
-            except ValueError:
+    @staticmethod
+    def _parse_reasons(text: str) -> list[tuple[str, int]]:
+        """Reason lines are parenthesised and indented under each queue entry."""
+        counter: Counter[str] = Counter()
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not (line.startswith("(") and line.endswith(")")):
                 continue
-        return 0
-
-    def _extract_reasons(self, text: str) -> list[str]:
-        reasons: dict[str, int] = {}
-        for line in text.splitlines():
-            if line.startswith("(") and line.endswith(")"):
-                reason = line[1:-1][:120]
-                reasons[reason] = reasons.get(reason, 0) + 1
-        return [f"{v}x: {k}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])][:5]
+            reason = line[1:-1].strip()
+            # Collapse per-message noise so reasons actually aggregate.
+            reason = re.sub(r"\b[0-9A-F]{8,}\b", "<id>", reason)
+            reason = re.sub(r"\S+@\S+", "<addr>", reason)
+            if reason:
+                counter[reason[:160]] += 1
+        return counter.most_common()
 
 
 class MailErrorsOutCheck(BaseCheck):
     NAME = "mail_errors_out"
-    DESCRIPTION = "Outbound mail errors: bounces, deferrals, relay rejections"
+    TITLE = "Ошибки исходящей почты"
+    DESCRIPTION = (
+        "Отклонённые и отложенные исходящие письма: какие домены отказывают "
+        "и с какими SMTP-кодами (например 550 5.7.1 от gmail.com)."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            count_r = executor.run_check("mail_errors_out_count", profile)
-            deferred_count_r = executor.run_check("mail_deferred_count", profile)
-            raw_r = executor.run_check("mail_errors_out", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
+        r = await executor.run_check("mail_errors_out", profile, limit=LOG_LINES)
+        if r.exit_code not in (0, 1):
+            return self._unknown(host, "не удалось прочитать /var/log/mail.log")
 
-        bounces = self._parse_int(count_r.stdout)
-        deferred = self._parse_int(deferred_count_r.stdout)
-        top_domains = self._extract_reject_domains(raw_r.stdout)
-        top_errors = self._extract_error_codes(raw_r.stdout)
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return self._result(
+                host, "ok", "исходящих ошибок за последнее время нет", {"errors": 0}
+            )
 
-        total = bounces + deferred
-        if total == 0:
-            status, summary = "ok", "исходящих ошибок нет"
-        elif bounces > 10:
-            status = "error"
-            summary = f"много отказов: {bounces} bounced, {deferred} deferred"
-        else:
-            status = "warning"
-            summary = f"исходящие ошибки: {bounces} bounced, {deferred} deferred"
+        bounced = sum(1 for ln in lines if "status=bounced" in ln)
+        deferred = sum(1 for ln in lines if "status=deferred" in ln)
+        domains = Counter(m.group(1).lower() for ln in lines for m in [_TO_DOMAIN_RE.search(ln)] if m)
+        codes = Counter(m.group(1) for ln in lines for m in [_ENHANCED_RE.search(ln)] if m)
+        smtp = Counter(m.group(1) for ln in lines for m in [_SMTP_CODE_RE.search(ln)] if m)
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={
-                "bounced": bounces,
-                "deferred": deferred,
-                "top_reject_domains": top_domains,
-                "top_error_codes": top_errors,
-            },
-            raw=raw_r.stdout[:2000],
-        )
+        details = {
+            "errors": len(lines),
+            "bounced": bounced,
+            "deferred": deferred,
+            "top_domains": [{"domain": d, "count": c} for d, c in domains.most_common(TOP_N)],
+            "top_codes": [{"code": c, "count": n} for c, n in codes.most_common(5)],
+            "top_smtp_codes": [{"code": c, "count": n} for c, n in smtp.most_common(5)],
+        }
 
-    def _parse_int(self, text: str) -> int:
-        for line in reversed(text.strip().splitlines()):
-            try:
-                return int(line.strip())
-            except ValueError:
-                continue
-        return 0
-
-    def _extract_reject_domains(self, text: str) -> list[str]:
-        domains: dict[str, int] = {}
-        for line in text.splitlines():
-            m = re.search(r"to=<[^@>]+@([^>]+)>", line)
-            if m:
-                d = m.group(1).lower()
-                domains[d] = domains.get(d, 0) + 1
-        return [f"{v}x {k}" for k, v in sorted(domains.items(), key=lambda x: -x[1])][:5]
-
-    def _extract_error_codes(self, text: str) -> list[str]:
-        codes: dict[str, int] = {}
-        for line in text.splitlines():
-            m = re.search(r"said: (\d{3} \d\.\d\.\d[^;(]*)", line)
-            if not m:
-                m = re.search(r"(5\d\d \d\.\d\.\d\S*)", line)
-            if m:
-                code = m.group(1)[:80].strip()
-                codes[code] = codes.get(code, 0) + 1
-        return [f"{v}x: {k}" for k, v in sorted(codes.items(), key=lambda x: -x[1])][:3]
+        status = "error" if bounced > 20 else "warning" if lines else "ok"
+        worst_domain = domains.most_common(1)
+        worst_code = codes.most_common(1)
+        bits = [f"{len(lines)} проблемных доставок ({bounced} отказов, {deferred} отложено)"]
+        if worst_domain:
+            bits.append(f"чаще всего {worst_domain[0][0]}")
+        if worst_code:
+            bits.append(f"код {worst_code[0][0]}")
+        return self._result(host, status, ", ".join(bits), details, r.stdout)
 
 
 class MailErrorsInCheck(BaseCheck):
     NAME = "mail_errors_in"
-    DESCRIPTION = "Inbound mail errors: NOQUEUE, policy rejections, spam blocks"
+    TITLE = "Ошибки входящей почты"
+    DESCRIPTION = (
+        "Отклонённые входящие подключения: reject-правила, неудачные SASL-логины, "
+        "оборванные соединения."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            count_r = executor.run_check("mail_errors_in_count", profile)
-            raw_r = executor.run_check("mail_errors_in", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
+        r = await executor.run_check("mail_errors_in", profile, limit=LOG_LINES)
+        if r.exit_code not in (0, 1):
+            return self._unknown(host, "не удалось прочитать /var/log/mail.log")
 
-        count = self._parse_int(count_r.stdout)
-        reject_reasons = self._extract_reject_reasons(raw_r.stdout)
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return self._result(
+                host, "ok", "входящих ошибок за последнее время нет", {"errors": 0}
+            )
 
-        if count == 0:
-            status, summary = "ok", "входящих отказов нет"
-        elif count > 100:
-            status = "warning"
-            summary = f"много входящих отказов: {count} (возможно атака)"
-        else:
-            status = "ok"
-            summary = f"входящих отказов: {count}"
-
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={"count": count, "top_reasons": reject_reasons},
-            raw=raw_r.stdout[:2000],
-        )
-
-    def _parse_int(self, text: str) -> int:
-        for line in reversed(text.strip().splitlines()):
-            try:
-                return int(line.strip())
-            except ValueError:
-                continue
-        return 0
-
-    def _extract_reject_reasons(self, text: str) -> list[str]:
-        reasons: dict[str, int] = {}
-        for line in text.splitlines():
-            m = re.search(r"reject: .+?; (.+?)(?:from=|$)", line)
+        rejects = sum(1 for ln in lines if "NOQUEUE: reject" in ln)
+        sasl = sum(1 for ln in lines if "SASL" in ln)
+        lost = sum(1 for ln in lines if "lost connection" in ln)
+        reasons = Counter()
+        for ln in lines:
+            m = re.search(r"NOQUEUE: reject: [^;]+; (.+?)(?: from=| to=|$)", ln)
             if m:
-                r = m.group(1)[:100].strip()
-                reasons[r] = reasons.get(r, 0) + 1
-        return [f"{v}x: {k}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])][:5]
+                reasons[m.group(1).strip()[:160]] += 1
+
+        details = {
+            "errors": len(lines),
+            "rejects": rejects,
+            "sasl_failures": sasl,
+            "lost_connections": lost,
+            "top_reasons": [{"reason": t, "count": c} for t, c in reasons.most_common(TOP_N)],
+        }
+        # Repeated SASL failures are the signal worth escalating: that is a
+        # credential-stuffing attempt, not ordinary spam rejection.
+        status = "warning" if sasl > 20 or rejects > 100 else "ok"
+        summary = (
+            f"{rejects} отклонено, {sasl} неудачных SASL-логинов, "
+            f"{lost} оборванных соединений"
+        )
+        return self._result(host, status, summary, details, r.stdout)
 
 
-class StatsSendersCheck(BaseCheck):
+class _StatsCheck(BaseCheck):
+    """Shared implementation for the two log-statistics checks."""
+
+    COMMAND = ""
+    LABEL = ""
+    KEY = ""
+
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+        host = executor.host_alias
+        r = await executor.run_check(self.COMMAND, profile, limit=TOP_N)
+        if r.exit_code not in (0, 1):
+            return self._unknown(host, "не удалось прочитать /var/log/mail.log")
+
+        rows = self._parse(r.stdout)
+        if not rows:
+            return self._result(
+                host, "ok", f"нет данных по {self.LABEL} за период", {self.KEY: []}
+            )
+
+        total = sum(c for _, c in rows)
+        top = rows[0]
+        details = {
+            self.KEY: [{"name": n, "count": c} for n, c in rows],
+            "total": total,
+        }
+        summary = f"всего {total}; лидер — {top[0]} ({top[1]})"
+        return self._result(host, "ok", summary, details, r.stdout)
+
+    @staticmethod
+    def _parse(text: str) -> list[tuple[str, int]]:
+        """`uniq -c | sort -rn` output: '   42 name'."""
+        rows = []
+        for line in (text or "").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            count = first_int(parts[0])
+            name = parts[1].strip()
+            if count is not None and name:
+                rows.append((name, count))
+        return rows
+
+
+class StatsSendersCheck(_StatsCheck):
     NAME = "stats_senders"
-    DESCRIPTION = "Top senders by sent message count (last mail log)"
-
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
-        host = executor.host_alias
-        try:
-            r = executor.run_check("stats_senders", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
-
-        entries = self._parse_counts(r.stdout)
-        total = sum(c for c, _ in entries)
-
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status="ok",
-            summary=f"топ отправителей, всего отправлено: {total}",
-            details={"top_senders": [{"count": c, "sender": s} for c, s in entries]},
-            raw=r.stdout[:2000],
-        )
-
-    def _parse_counts(self, text: str) -> list[tuple[int, str]]:
-        results = []
-        for line in text.strip().splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2:
-                try:
-                    results.append((int(parts[0]), parts[1]))
-                except ValueError:
-                    pass
-        return results[:10]
+    TITLE = "Статистика отправителей"
+    DESCRIPTION = "Кто отправляет больше всего писем с этого сервера — топ адресов."
+    COMMAND = "stats_senders"
+    LABEL = "отправителям"
+    KEY = "top_senders"
 
 
-class StatsDomainsCheck(BaseCheck):
+class StatsDomainsCheck(_StatsCheck):
     NAME = "stats_domains"
-    DESCRIPTION = "Top recipient domains by sent message count"
-
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
-        host = executor.host_alias
-        try:
-            r = executor.run_check("stats_domains", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
-
-        entries = self._parse_counts(r.stdout)
-        total = sum(c for c, _ in entries)
-
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status="ok",
-            summary=f"топ доменов-получателей, всего: {total}",
-            details={"top_domains": [{"count": c, "domain": d} for c, d in entries]},
-            raw=r.stdout[:2000],
-        )
-
-    def _parse_counts(self, text: str) -> list[tuple[int, str]]:
-        results = []
-        for line in text.strip().splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2:
-                try:
-                    results.append((int(parts[0]), parts[1]))
-                except ValueError:
-                    pass
-        return results[:10]
+    TITLE = "Статистика доменов"
+    DESCRIPTION = "В какие домены уходит больше всего писем — топ получателей."
+    COMMAND = "stats_domains"
+    LABEL = "доменам"
+    KEY = "top_domains"

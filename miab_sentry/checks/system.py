@@ -1,116 +1,161 @@
+"""CPU load, memory, disk, uptime, pending-reboot."""
+
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
-from .base import BaseCheck, CheckResult
+from miab_sentry.checks.base import BaseCheck, CheckResult
+from miab_sentry.checks.parsing import human_bytes, to_float, to_int
 
 if TYPE_CHECKING:
-    from miab_sentry.ssh.executor import SSHExecutor
     from miab_sentry.profiles.base import BaseProfile
+    from miab_sentry.ssh.executor import SSHExecutor
+
+DISK_WARN_PCT = 85
+DISK_CRIT_PCT = 93
+# Load is judged per core; below this multiple of core count we say nothing.
+LOAD_WARN_PER_CORE = 1.5
+MEM_WARN_PCT = 90
 
 
 class SystemCheck(BaseCheck):
     NAME = "system"
-    DESCRIPTION = "CPU load, memory, disk usage, uptime, reboot-required flag"
+    TITLE = "Система"
+    DESCRIPTION = (
+        "Загрузка CPU, использование памяти и swap, заполнение дисков, "
+        "аптайм и необходимость перезагрузки после обновления ядра."
+    )
 
-    def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def run(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
         host = executor.host_alias
-        try:
-            uptime_r = executor.run_check("uptime", profile)
-            reboot_r = executor.run_check("reboot_required", profile)
-            disk_r = executor.run_check("disk_usage", profile)
-            mem_r = executor.run_check("memory_usage", profile)
-            load_r = executor.run_check("cpu_load", profile)
-        except Exception as e:
-            return self._error_result(host, f"SSH error: {e}")
-
-        load1 = self._parse_load(load_r.stdout)
-        reboot_required = reboot_r.stdout.strip().lower() == "yes"
-        disk_issues = self._parse_disk(disk_r.stdout)
-        mem = self._parse_memory(mem_r.stdout)
-        uptime_str = self._parse_uptime(uptime_r.stdout)
-
+        details: dict = {}
+        problems: list[str] = []
         status = "ok"
-        problems = []
+        raw_parts: list[str] = []
 
-        if reboot_required:
-            problems.append("требуется перезагрузка")
+        load_r = await executor.run_check("load", profile)
+        raw_parts.append(load_r.stdout)
+        load = self._parse_load(load_r.stdout)
+        if load is None:
+            # /proc/loadavg is always present on Linux; failing to read it means
+            # the connection or the host is in a state we should not call healthy.
+            return self._unknown(host, "не удалось прочитать /proc/loadavg")
+        cpu_r = await executor.run_check("cpu_count", profile)
+        cores = to_int(cpu_r.stdout.strip()) or None
+        if cores:
+            load["cores"] = cores
+            load["per_core"] = round(load["1min"] / cores, 2)
+        details["load"] = load
+        if cores and load["1min"] > cores * LOAD_WARN_PER_CORE:
+            problems.append(f"нагрузка {load['1min']:.2f} на {cores} ядер")
             status = "warning"
 
-        for mount, pct in disk_issues:
-            if pct >= 95:
-                problems.append(f"диск {mount} заполнен на {pct}%")
-                status = "error"
-            elif pct >= 80:
-                problems.append(f"диск {mount}: {pct}%")
-                if status == "ok":
-                    status = "warning"
+        mem_r = await executor.run_check("memory", profile)
+        raw_parts.append(mem_r.stdout)
+        mem = self._parse_memory(mem_r.stdout)
+        if mem:
+            details["memory"] = mem
+            if mem["used_pct"] >= MEM_WARN_PCT:
+                problems.append(f"память занята на {mem['used_pct']}%")
+                status = "warning"
+        else:
+            details["memory_error"] = "не разобран вывод free"
 
-        if load1 > 8.0:
-            problems.append(f"критическая нагрузка CPU: {load1}")
-            status = "error"
-        elif load1 > 4.0:
-            problems.append(f"высокая нагрузка CPU: {load1}")
+        disk_r = await executor.run_check("disk", profile)
+        raw_parts.append(disk_r.stdout)
+        disks = self._parse_disk(disk_r.stdout)
+        if disks:
+            details["disks"] = disks
+            for d in disks:
+                if d["used_pct"] >= DISK_CRIT_PCT:
+                    problems.append(f"диск {d['mount']} заполнен на {d['used_pct']}%")
+                    status = "error"
+                elif d["used_pct"] >= DISK_WARN_PCT and status != "error":
+                    problems.append(f"диск {d['mount']} заполнен на {d['used_pct']}%")
+                    status = "warning"
+        else:
+            details["disk_error"] = "не разобран вывод df"
+
+        up_r = await executor.run_check("uptime", profile)
+        details["uptime"] = up_r.stdout.strip().splitlines()[0] if up_r.stdout.strip() else "?"
+
+        reboot_r = await executor.run_check("reboot_required", profile)
+        reboot_required = "REBOOT_REQUIRED" in reboot_r.stdout
+        details["reboot_required"] = reboot_required
+        if reboot_required:
+            problems.append("требуется перезагрузка")
             if status == "ok":
                 status = "warning"
 
-        summary = "; ".join(problems) if problems else "система в норме"
+        if problems:
+            summary = "; ".join(problems)
+        else:
+            mem_txt = f", память {mem['used_pct']}%" if mem else ""
+            summary = f"нагрузка {load['1min']:.2f}{mem_txt}, диски в норме"
 
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status=status,
-            summary=summary,
-            details={
-                "uptime": uptime_str,
-                "load_1m": load1,
-                "reboot_required": reboot_required,
-                "disk_issues": [{"mount": m, "pct": p} for m, p in disk_issues],
-                "mem_total_mb": mem.get("total"),
-                "mem_used_mb": mem.get("used"),
-                "mem_free_mb": mem.get("free"),
-            },
-            raw=disk_r.stdout[:1500],
-        )
+        return self._result(host, status, summary, details, "\n".join(raw_parts))
 
-    def _parse_load(self, text: str) -> float:
-        parts = text.strip().split()
+    # ── parsers ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_load(text: str) -> dict | None:
+        """/proc/loadavg: '0.10 0.20 0.30 1/234 5678'."""
+        parts = (text or "").split()
+        if len(parts) < 3:
+            return None
         try:
-            return float(parts[0])
-        except (IndexError, ValueError):
-            return 0.0
+            one, five, fifteen = (float(parts[i]) for i in range(3))
+        except ValueError:
+            return None
+        result = {"1min": one, "5min": five, "15min": fifteen}
+        # The 4th field is running/total tasks - not core count. Cores are
+        # inferred from nothing here, so leave it absent unless we know.
+        return result
 
-    def _parse_uptime(self, text: str) -> str:
-        m = re.search(r"up (.+?),\s+\d+ user", text)
-        return m.group(1).strip() if m else text.strip()[:40]
-
-    def _parse_disk(self, text: str) -> list[tuple[str, int]]:
-        issues = []
-        for line in text.strip().splitlines():
-            parts = line.split()
-            if len(parts) < 5:
+    @staticmethod
+    def _parse_memory(text: str) -> dict | None:
+        """`free -b` output; the Mem: row."""
+        for line in (text or "").splitlines():
+            if not line.lower().startswith("mem:"):
                 continue
-            mount = parts[0]
-            pct_str = parts[4].rstrip("%")
-            try:
-                pct = int(pct_str)
-                if pct >= 80:
-                    issues.append((mount, pct))
-            except ValueError:
-                continue
-        return issues
+            cols = line.split()
+            if len(cols) < 3:
+                return None
+            total = to_int(cols[1])
+            used = to_int(cols[2])
+            available = to_int(cols[6]) if len(cols) > 6 else None
+            if not total or used is None:
+                return None
+            # 'available' reflects reclaimable cache and is the number an
+            # operator actually cares about; fall back to used when absent.
+            really_used = total - available if available is not None else used
+            return {
+                "total": total,
+                "used": really_used,
+                "total_h": human_bytes(total),
+                "used_h": human_bytes(really_used),
+                "used_pct": round(really_used / total * 100),
+            }
+        return None
 
-    def _parse_memory(self, text: str) -> dict:
-        for line in text.splitlines():
-            if line.startswith("Mem:"):
-                parts = line.split()
-                try:
-                    return {
-                        "total": int(parts[1]),
-                        "used": int(parts[2]),
-                        "free": int(parts[3]),
-                    }
-                except (IndexError, ValueError):
-                    pass
-        return {}
+    @staticmethod
+    def _parse_disk(text: str) -> list[dict]:
+        """`df -PB1` output, POSIX format: one filesystem per line."""
+        disks: list[dict] = []
+        for line in (text or "").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) < 6:
+                continue
+            size, used, mount = to_int(cols[1]), to_int(cols[2]), cols[5]
+            if not size:
+                continue
+            pct = to_float(cols[4].rstrip("%"))
+            disks.append(
+                {
+                    "mount": mount,
+                    "size_h": human_bytes(size),
+                    "used_h": human_bytes(used),
+                    "used_pct": round(pct) if pct is not None else round(used / size * 100),
+                }
+            )
+        return disks
