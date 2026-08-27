@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtualenv
+.venv/
+venv/
+env/
+
+# Tests / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime secrets and state — NEVER commit these
+config.yaml
+inventory.yaml
+*.db
+*.sqlite
+*.sqlite3
+data/
+logs/
+*.log
+
+# SSH keys
+*.pem
+id_rsa*
+id_ed25519*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
