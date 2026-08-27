@@ -1,21 +1,48 @@
+# miab-sentry configuration. Copy to config.yaml and edit.
+# config.yaml contains secrets: keep it chmod 600 and out of git.
+
 telegram:
-  token: "YOUR_BOT_TOKEN_HERE"
+  # From @BotFather
+  token: "123456:ABC-DEF..."
+  # Telegram user IDs allowed to use the bot. Ask @userinfobot for yours.
+  # An empty list means nobody is authorised and the bot answers no one.
   allowed_users:
-    - 123456789   # your Telegram user ID
+    - 123456789
+  # Optional: restrict to specific chats as well. Empty means any chat.
+  allowed_chats: []
 
 ssh:
   connect_timeout: 10
+  # Wall-clock budget for a single read-only check.
   command_timeout: 30
-  banner_timeout: 15
-  strict_host_key_checking: false  # set true + known_hosts_path for production
+  # Budget for mutating actions; apt upgrade routinely needs minutes.
+  action_timeout: 900
+  # Cap on bytes read from one command.
+  max_output_bytes: 1048576
+  # Leave true. Turning this off accepts any host key, which exposes a bot
+  # holding root keys to man-in-the-middle attacks.
+  strict_host_key_checking: true
+  # Defaults to ~/.ssh/known_hosts for the account running the bot.
+  known_hosts_path: null
+  connection_idle_ttl: 60
+
+llm:
+  # off | anthropic | openai | openrouter
+  # 'off' is fully supported: every command works without an LLM.
+  provider: "off"
+  api_key: ""
+  # Model for explanations. Blank uses the provider default
+  # (claude-haiku-4-5 for anthropic, gpt-4o-mini for openai).
+  model: ""
+  # Cheaper model for choosing which checks to run. Blank reuses `model`.
+  dispatch_model: ""
+  # Only for openai-compatible gateways; openrouter is filled in automatically.
+  base_url: ""
+  # Whether deterministic /commands also get an LLM gloss. Costs money per
+  # call; the formatter is complete without it.
+  summarize_commands: false
+  request_timeout: 30
+  max_retries: 2
 
 storage:
   db_path: "data/audit.db"
-
-llm:
-  provider: "off"            # off | anthropic | openai | openrouter
-  api_key: ""
-  model: ""                  # e.g. claude-haiku-4-5-20251001 or gpt-4o-mini
-  dispatch_model: ""         # separate (cheaper) model for check selection; falls back to model
-  base_url: ""               # for openrouter: https://openrouter.ai/api/v1
-  summarize_commands: false  # use LLM to summarize /command results (costs tokens)

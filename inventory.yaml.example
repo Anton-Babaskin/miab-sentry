@@ -1,29 +1,43 @@
-hosts:
-  - alias: "miab-prod"
-    host: "203.0.113.10"
-    port: 22
-    user: "root"
-    key_path: "/root/.ssh/id_ed25519_miab"
-    profile: "miab"
-    tags:
-      - production
-      - mail
-    extra:
-      backup_path: "/home/user-data/backups"
-      tls_port: 443
-      tls_domains:
-        - "mail.example.com"
+# Servers miab-sentry manages. Copy to inventory.yaml and edit.
+# Every value that reaches a remote shell is validated when this file loads,
+# so a malformed entry fails at startup rather than at command time.
 
-  - alias: "mail-generic"
-    host: "203.0.113.20"
-    port: 2222
-    user: "admin"
-    key_path: "/root/.ssh/id_ed25519_mail"
-    profile: "generic"
-    tags:
-      - staging
+hosts:
+  - alias: miab-prod          # letters, digits and . _ @ + - only
+    host: mail.example.com
+    port: 22
+    user: root
+    key_path: /home/miabsentry/.ssh/id_ed25519
+    profile: miab             # miab | generic | vpn | proxmox
+    tags: [prod, mail]
     extra:
-      backup_path: "/var/backups/mail"
-      tls_port: 25
       tls_domains:
-        - "smtp.example.org"
+        - mail.example.com
+        - example.com
+      tls_port: 443
+      backup_path: /home/user-data/backup
+
+  - alias: web-01
+    host: 192.0.2.10
+    user: root
+    key_path: /home/miabsentry/.ssh/id_ed25519
+    profile: generic
+    tags: [prod]
+    extra:
+      backup_path: /var/backups
+
+  - alias: vpn-gw
+    host: vpn.example.com
+    user: root
+    key_path: /home/miabsentry/.ssh/id_ed25519
+    profile: vpn
+    tags: [infra]
+    extra:
+      vpn_interface: wg0
+
+  - alias: pve-01
+    host: 192.0.2.20
+    user: root
+    key_path: /home/miabsentry/.ssh/id_ed25519
+    profile: proxmox
+    tags: [infra, virt]

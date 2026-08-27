@@ -1,480 +1,410 @@
+"""Telegram handlers.
+
+Handlers are generated from :mod:`miab_sentry.core.registry`, so adding a
+command means adding one row to the registry rather than editing four places.
+
+Authorisation is a single decorator applied to every entry point -- commands,
+callbacks and free text alike -- and every refusal is written to the audit log.
 """
-All Telegram handlers: slash commands, inline callbacks, text messages.
-Authentication is checked at the top of every public handler.
-"""
+
 from __future__ import annotations
 
+import functools
 import logging
-from typing import TYPE_CHECKING
+from collections import OrderedDict
+from typing import Awaitable, Callable, Optional
 
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import (
-    ContextTypes,
-    CommandHandler,
+    Application,
     CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
 )
 
-from miab_sentry.actions.base import create_pending, consume_pending
+from miab_sentry.actions import ConfirmOutcome, PendingActionStore
+from miab_sentry.core.dispatcher import Actor, CheckRun, Dispatcher
+from miab_sentry.core.registry import ROUTES, RouteKind, resolve
+from miab_sentry.profiles import UnknownProfileError, get_profile
 from miab_sentry.telegram import formatting as fmt
 from miab_sentry.telegram import keyboards as kb
 
-if TYPE_CHECKING:
-    from miab_sentry.config import AppConfig, Inventory
-    from miab_sentry.core.dispatcher import Dispatcher
-    from miab_sentry.llm.base import LLMProvider
-
 logger = logging.getLogger(__name__)
 
-# ── Per-user session: remember last used host and section ────────────────────
-_session: dict[int, dict] = {}  # user_id → {"host": str, "section": str}
+MD = ParseMode.MARKDOWN_V2
+MAX_SESSIONS = 5000
 
 
-def _get_session(user_id: int) -> dict:
-    return _session.setdefault(user_id, {})
+class SessionStore:
+    """Remembers each user's last selected host.
+
+    Bounded, so a public bot cannot grow this without limit; entries are plain
+    conveniences and losing them on restart is harmless.
+    """
+
+    def __init__(self, max_entries: int = MAX_SESSIONS):
+        self._data: "OrderedDict[int, str]" = OrderedDict()
+        self._max = max_entries
+
+    def get(self, user_id: int) -> Optional[str]:
+        if user_id in self._data:
+            self._data.move_to_end(user_id)
+            return self._data[user_id]
+        return None
+
+    def set(self, user_id: int, host: str) -> None:
+        self._data[user_id] = host
+        self._data.move_to_end(user_id)
+        while len(self._data) > self._max:
+            self._data.popitem(last=False)
 
 
-def _set_host(user_id: int, host: str):
-    _get_session(user_id)["host"] = host
+def create_handlers(config, dispatcher: Dispatcher, audit) -> list:
+    allowed_users = set(config.telegram.allowed_users)
+    allowed_chats = set(config.telegram.allowed_chats)
+    sessions = SessionStore()
+    pending = PendingActionStore()
 
+    # ── authorisation ───────────────────────────────────────────────────────
 
-def _get_host(user_id: int, args: list[str]) -> tuple[str | None, str | None]:
-    if args:
-        return args[-1], None
-    host = _get_session(user_id).get("host")
-    if host:
-        return host, None
-    return None, "Укажи хост: `/command <host>` или выбери через меню /start"
-
-
-# ── Auth ─────────────────────────────────────────────────────────────────────
-
-def _is_allowed(user_id: int, allowed: list[int]) -> bool:
-    return user_id in allowed
-
-
-# ── Handler factory ───────────────────────────────────────────────────────────
-
-def create_handlers(
-    config: "AppConfig",
-    inventory: "Inventory",
-    dispatcher: "Dispatcher",
-    llm: "LLMProvider",
-) -> list:
-    allowed = config.telegram.allowed_users
-
-    # ── Helpers ──────────────────────────────────────────────────────────────
-
-    async def _auth(update: Update) -> bool:
-        if not _is_allowed(update.effective_user.id, allowed):
-            await update.effective_message.reply_text("⛔ Доступ запрещён.")
-            return False
-        return True
-
-    async def _run_checks_and_reply(
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        check_names: list[str],
-        host_alias: str,
-        command: str,
-    ):
+    def _actor(update: Update) -> Optional[Actor]:
         user = update.effective_user
-        _set_host(user.id, host_alias)
-
-        msg = await update.effective_message.reply_text(
-            f"⏳ Проверяю `{host_alias}`…", parse_mode="Markdown"
-        )
-
-        results = await dispatcher.run_checks(
-            check_names=check_names,
-            host_alias=host_alias,
+        if user is None:
+            # Channel posts and anonymous group admins have no user; there is
+            # nobody to authorise, so the update is simply not for us.
+            return None
+        chat = update.effective_chat
+        return Actor(
             user_id=user.id,
-            username=user.username or str(user.id),
-            command=command,
+            username=user.username or user.full_name or str(user.id),
+            chat_id=chat.id if chat else None,
         )
 
-        llm_summary = dispatcher.llm_summarize(results)
-        text = fmt.format_check_results(results, host_alias, llm_summary)
-        keyboard = kb.followup(host_alias, [r.check_name for r in results])
+    def authorised(handler: Callable[..., Awaitable[None]]):
+        @functools.wraps(handler)
+        async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            actor = _actor(update)
+            if actor is None:
+                return
+            if actor.user_id not in allowed_users or (
+                allowed_chats and actor.chat_id not in allowed_chats
+            ):
+                what = (
+                    update.callback_query.data
+                    if update.callback_query
+                    else (update.message.text if update.message else "?")
+                )
+                audit.denied(actor.user_id, actor.username, actor.chat_id, str(what)[:200])
+                logger.warning(
+                    "denied user=%s chat=%s data=%r", actor.user_id, actor.chat_id, str(what)[:80]
+                )
+                # Answer callbacks so the client stops spinning, but do not
+                # rewrite the message: in a group that would let a stranger
+                # clobber an authorised operator's result.
+                if update.callback_query:
+                    await update.callback_query.answer("Доступ запрещён", show_alert=True)
+                elif update.message:
+                    await update.message.reply_text("⛔ Доступ запрещён.")
+                return
+            return await handler(update, context, actor)
 
-        await msg.edit_text(text, parse_mode="Markdown", reply_markup=keyboard)
+        return wrapper
 
-    async def _send_action_confirm(update, action_type, params, host_alias):
-        user = update.effective_user
-        action = create_pending(
+    # ── shared helpers ──────────────────────────────────────────────────────
+
+    def _supported(host_alias: str) -> set[str]:
+        host = dispatcher.inventory.get(host_alias)
+        if host is None:
+            return set()
+        try:
+            return get_profile(host.profile).SUPPORTED_CHECKS
+        except UnknownProfileError:
+            return set()
+
+    def _resolve_host(args: list[str], actor: Actor) -> Optional[str]:
+        """Host is the last positional argument, else the session default."""
+        if args:
+            candidate = args[-1]
+            if dispatcher.inventory.get(candidate):
+                return candidate
+        return sessions.get(actor.user_id)
+
+    async def _send_run(target, run: CheckRun, title: str, host: str, edit: bool):
+        if not run.ok:
+            text, markup = fmt.format_error(run.error, host), None
+        else:
+            run.llm_summary = run.llm_summary or await dispatcher.summarize(run)
+            text = fmt.format_check_results(
+                run.results, host, title=title, llm_summary=run.llm_summary
+            )
+            markup = kb.followup(host, [r.check_name for r in run.results], _supported(host))
+        if edit:
+            await target.edit_text(text, parse_mode=MD, reply_markup=markup)
+        else:
+            await target.reply_text(text, parse_mode=MD, reply_markup=markup)
+
+    async def _run_checks(update, actor, route, host: str, message=None):
+        placeholder = message or await update.effective_message.reply_text(
+            fmt.esc(f"⏳ Опрашиваю {host}…"), parse_mode=MD
+        )
+        sessions.set(actor.user_id, host)
+        run = await dispatcher.run_checks(
+            list(route.checks), host, actor, command=route.command
+        )
+        await _send_run(placeholder, run, route.title, host, edit=True)
+
+    async def _ask_confirmation(update, actor, action_type: str, params: dict, host: str, message=None):
+        action = pending.create(
             action_type=action_type,
             params=params,
-            requester_id=user.id,
-            host=host_alias,
+            requester_id=actor.user_id,
+            host=host,
+            chat_id=actor.chat_id,
         )
-        params["action_id"] = action.action_id
-        text = fmt.format_confirmation(action_type, params, host_alias)
-        keyboard = kb.confirmation(action.action_id)
-        await update.effective_message.reply_text(text, parse_mode="Markdown", reply_markup=keyboard)
+        from miab_sentry.actions.base import ACTION_TTL_SECONDS
 
-    # ── /start ────────────────────────────────────────────────────────────────
+        text = fmt.format_confirmation(action.describe(), ACTION_TTL_SECONDS)
+        markup = kb.confirmation(action.action_id)
+        if message:
+            await message.edit_text(text, parse_mode=MD, reply_markup=markup)
+        else:
+            await update.effective_message.reply_text(text, parse_mode=MD, reply_markup=markup)
 
-    async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        await update.message.reply_text(
-            "👋 *miab-sentry* — MailOps агент\n\n"
-            "Выбери раздел в меню или используй /команды.\n"
-            "Список хостов: /hosts",
-            parse_mode="Markdown",
-            reply_markup=kb.MAIN_MENU_KEYBOARD,
-        )
+    async def _need_host(update, message=None):
+        aliases = dispatcher.inventory.aliases()
+        text = fmt.esc("Укажи сервер:")
+        markup = kb.host_list(aliases)
+        if message:
+            await message.edit_text(text, parse_mode=MD, reply_markup=markup)
+        else:
+            await update.effective_message.reply_text(text, parse_mode=MD, reply_markup=markup)
 
-    # ── /hosts ────────────────────────────────────────────────────────────────
+    # ── commands ────────────────────────────────────────────────────────────
 
-    async def cmd_hosts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        text = fmt.format_hosts_list(inventory.hosts)
-        await update.message.reply_text(text, parse_mode="Markdown")
-
-    # ── Check commands ────────────────────────────────────────────────────────
-
-    async def _check_cmd(
-        update: Update, context: ContextTypes.DEFAULT_TYPE,
-        check_names: list[str], cmd: str
-    ):
-        if not await _auth(update):
-            return
-        user = update.effective_user
-        host_alias, err = _get_host(user.id, context.args or [])
-        if err:
-            await update.message.reply_text(err, parse_mode="Markdown")
-            return
-        await _run_checks_and_reply(update, context, check_names, host_alias, cmd)
-
-    async def cmd_health(u, c): await _check_cmd(u, c, ["system", "services", "mail_queue"], "health")
-    async def cmd_system(u, c): await _check_cmd(u, c, ["system"], "system")
-    async def cmd_updates(u, c): await _check_cmd(u, c, ["updates"], "updates")
-    async def cmd_services(u, c): await _check_cmd(u, c, ["services"], "services")
-    async def cmd_mailq(u, c): await _check_cmd(u, c, ["mail_queue"], "mailq")
-    async def cmd_mailq_deferred(u, c): await _check_cmd(u, c, ["mail_deferred"], "mailq_deferred")
-    async def cmd_mail_errors_out(u, c): await _check_cmd(u, c, ["mail_errors_out"], "mail_errors_out")
-    async def cmd_mail_errors_in(u, c): await _check_cmd(u, c, ["mail_errors_in"], "mail_errors_in")
-    async def cmd_stats_senders(u, c): await _check_cmd(u, c, ["stats_senders"], "stats_senders")
-    async def cmd_stats_domains(u, c): await _check_cmd(u, c, ["stats_domains"], "stats_domains")
-    async def cmd_fail2ban(u, c): await _check_cmd(u, c, ["fail2ban"], "fail2ban")
-    async def cmd_tls(u, c): await _check_cmd(u, c, ["tls"], "tls")
-    async def cmd_backup(u, c): await _check_cmd(u, c, ["backup"], "backup")
-
-    # ── Action commands ───────────────────────────────────────────────────────
-
-    async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        args = context.args or []
-        if len(args) < 2:
-            await update.message.reply_text(
-                "Использование: `/restart <service> <host>`", parse_mode="Markdown"
-            )
-            return
-        service, host_alias = args[0], args[1]
-        from miab_sentry.profiles import get_profile
-        profile = get_profile(inventory.get(host_alias).profile if inventory.get(host_alias) else "generic")
-        if not profile.can_restart(service):
-            await update.message.reply_text(
-                f"❌ Сервис `{service}` не разрешён.\n"
-                f"Разрешены: `{', '.join(sorted(profile.ALLOWED_RESTART_SERVICES))}`",
-                parse_mode="Markdown",
-            )
-            return
-        await _send_action_confirm(update, "restart_service", {"service": service}, host_alias)
-
-    async def cmd_upgrade(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        host_alias, err = _get_host(update.effective_user.id, context.args or [])
-        if err:
-            await update.message.reply_text(err, parse_mode="Markdown")
-            return
-        await _send_action_confirm(update, "install_updates", {}, host_alias)
-
-    async def cmd_reboot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        host_alias, err = _get_host(update.effective_user.id, context.args or [])
-        if err:
-            await update.message.reply_text(err, parse_mode="Markdown")
-            return
-        await _send_action_confirm(update, "reboot", {}, host_alias)
-
-    # ── Callback query handler (menus + confirmations) ───────────────────────
-
-    async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        query = update.callback_query
-        await query.answer()
-
-        user = update.effective_user
-        if not _is_allowed(user.id, allowed):
-            await query.edit_message_text("⛔ Доступ запрещён.")
-            return
-
-        data: str = query.data
-
-        # Main menu navigation
-        if data == "menu:main":
-            await query.edit_message_text(
-                "Выбери раздел:", reply_markup=_section_selection_kb()
-            )
-            return
-
-        # Section button from reply keyboard → show host selection
-        if data.startswith("section:"):
-            section = data.split(":", 1)[1]
-            if not inventory.hosts:
-                await query.edit_message_text("Инвентарь пуст.")
-                return
-            await query.edit_message_text(
-                f"{kb.SECTION_LABELS.get(section, section)} — выбери хост:",
-                reply_markup=kb.host_selection(inventory.hosts, section),
-            )
-            return
-
-        # Host selected for a section
-        if data.startswith("host:"):
-            _, host_alias, section = data.split(":", 2)
-            _set_host(user.id, host_alias)
-            menu_fn = kb.SECTION_MENUS.get(section)
-            if menu_fn:
-                await query.edit_message_text(
-                    f"Хост: `{host_alias}`\nВыбери действие:",
-                    parse_mode="Markdown",
-                    reply_markup=menu_fn(host_alias),
-                )
-            return
-
-        # Back to host selection
-        if data.startswith("back:"):
-            section = data.split(":", 1)[1]
-            await query.edit_message_text(
-                f"{kb.SECTION_LABELS.get(section, section)} — выбери хост:",
-                reply_markup=kb.host_selection(inventory.hosts, section),
-            )
-            return
-
-        # Run a check via button
-        if data.startswith("run:"):
-            _, check_cmd, host_alias = data.split(":", 2)
-            _set_host(user.id, host_alias)
-
-            check_map = {
-                "health": ["system", "services", "mail_queue"],
-                "system": ["system"],
-                "updates": ["updates"],
-                "services": ["services"],
-                "mailq": ["mail_queue"],
-                "mailq_deferred": ["mail_deferred"],
-                "mail_errors_out": ["mail_errors_out"],
-                "mail_errors_in": ["mail_errors_in"],
-                "stats_senders": ["stats_senders"],
-                "stats_domains": ["stats_domains"],
-                "fail2ban": ["fail2ban"],
-                "tls": ["tls"],
-                "backup": ["backup"],
-            }
-            check_names = check_map.get(check_cmd)
-            if not check_names:
-                await query.edit_message_text(f"Неизвестная проверка: {check_cmd}")
-                return
-
-            await query.edit_message_text(f"⏳ Проверяю `{host_alias}`…", parse_mode="Markdown")
-            results = await dispatcher.run_checks(
-                check_names=check_names,
-                host_alias=host_alias,
-                user_id=user.id,
-                username=user.username or str(user.id),
-                command=check_cmd,
-            )
-            llm_summary = dispatcher.llm_summarize(results)
-            text = fmt.format_check_results(results, host_alias, llm_summary)
-            keyboard = kb.followup(host_alias, [r.check_name for r in results])
-            await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
-            return
-
-        # Action via button (sends confirmation)
-        if data.startswith("action:"):
-            _, action_name, host_alias = data.split(":", 2)
-            _set_host(user.id, host_alias)
-            action_map = {
-                "upgrade": ("install_updates", {}),
-                "reboot": ("reboot", {}),
-            }
-            if action_name not in action_map:
-                await query.edit_message_text(f"Неизвестное действие: {action_name}")
-                return
-            action_type, params = action_map[action_name]
-            action = create_pending(
-                action_type=action_type,
-                params=params,
-                requester_id=user.id,
-                host=host_alias,
-            )
-            params["action_id"] = action.action_id
-            text = fmt.format_confirmation(action_type, params, host_alias)
-            await query.edit_message_text(
-                text, parse_mode="Markdown", reply_markup=kb.confirmation(action.action_id)
-            )
-            return
-
-        # Confirm or cancel a pending action
-        if data.startswith("confirm:") or data.startswith("cancel:"):
-            prefix, action_id = data.split(":", 1)
-            action = consume_pending(action_id)
-
-            if action is None:
-                await query.edit_message_text("⏰ Действие устарело или уже выполнено.")
-                return
-
-            if action.requester_id != user.id:
-                await query.edit_message_text("⛔ Подтвердить может только инициатор.")
-                return
-
-            if prefix == "cancel":
-                await query.edit_message_text("❌ Действие отменено.")
-                return
-
-            await query.edit_message_text(
-                f"⏳ Выполняю на `{action.host}`…", parse_mode="Markdown"
-            )
-            result = await dispatcher.run_action(
-                action_type=action.action_type,
-                params=action.params,
-                host_alias=action.host,
-                user_id=user.id,
-                username=user.username or str(user.id),
-            )
-            text = fmt.format_action_result(result, action.host)
-            await query.edit_message_text(text, parse_mode="Markdown")
-            return
-
-    # ── Text message handler (section menu buttons + unknown text) ───────────
-
-    async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not await _auth(update):
-            return
-        text = update.message.text.strip()
-
-        # Map reply keyboard buttons to section selections
-        section_map = {
-            "📬 Почта": "mail",
-            "🖥 Серверы": "system",
-            "🔐 Безопасность": "security",
-            "📦 Бэкапы": "backup",
-            "⚙️ Обновления": "updates",
-            "📋 Все команды": None,
-        }
-
-        if text in section_map:
-            section = section_map[text]
-            if section is None:
-                # Show command list
-                await update.message.reply_text(
-                    "*Доступные команды:*\n\n"
-                    "/health /system /updates /services\n"
-                    "/mailq /mailq\\_deferred /mail\\_errors\\_out /mail\\_errors\\_in\n"
-                    "/stats\\_senders /stats\\_domains\n"
-                    "/fail2ban /tls /backup\n"
-                    "/restart <service> <host>\n"
-                    "/upgrade <host> /reboot <host>\n"
-                    "/hosts",
-                    parse_mode="Markdown",
-                )
-                return
-
-            if not inventory.hosts:
-                await update.message.reply_text("Инвентарь пуст.")
-                return
-
-            await update.message.reply_text(
-                f"{kb.SECTION_LABELS.get(section, section)} — выбери хост:",
-                reply_markup=kb.host_selection(inventory.hosts, section),
-            )
-            return
-
-        # Unknown text: guide user
-        if not llm.is_available:
-            await update.message.reply_text(
-                "Используй кнопки меню или /команды.\n"
-                "Список хостов: /hosts",
-                reply_markup=kb.MAIN_MENU_KEYBOARD,
+    @authorised
+    async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+        host = sessions.get(actor.user_id)
+        lines = [
+            "*miab\\-sentry*",
+            "",
+            fmt.esc("Диагностика почтовых серверов по SSH."),
+            fmt.esc("Напиши вопрос обычным текстом или выбери раздел ниже."),
+        ]
+        if host:
+            await update.effective_message.reply_text(
+                "\n".join(lines) + f"\n\n{fmt.esc('Текущий сервер:')} `{fmt.esc(host)}`",
+                parse_mode=MD,
+                reply_markup=kb.main_menu(host, _supported(host)),
             )
         else:
-            # LLM available: explain results of a quick health check for last known host
-            user = update.effective_user
-            host_alias = _get_session(user.id).get("host")
-            if not host_alias:
-                await update.message.reply_text(
-                    "Укажи хост сначала — используй меню или /hosts",
-                    reply_markup=kb.MAIN_MENU_KEYBOARD,
-                )
+            await update.effective_message.reply_text("\n".join(lines), parse_mode=MD)
+            await _need_host(update)
+
+    @authorised
+    async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+        lines = ["*Команды*", ""]
+        for route in ROUTES.values():
+            lines.append(f"`{fmt.esc(route.usage)}` — {fmt.esc(route.description)}")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=MD)
+
+    @authorised
+    async def cmd_hosts(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+        await update.effective_message.reply_text(
+            fmt.format_hosts(dispatcher.inventory.hosts),
+            parse_mode=MD,
+            reply_markup=kb.host_list(dispatcher.inventory.aliases()),
+        )
+
+    def make_command_handler(route):
+        @authorised
+        async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+            args = context.args or []
+            if route.kind is RouteKind.ACTION and route.args:
+                # e.g. /restart <service> <host>
+                if len(args) < len(route.args) + 1:
+                    await update.effective_message.reply_text(
+                        fmt.format_error(f"Использование: {route.usage}"), parse_mode=MD
+                    )
+                    return
+                params = dict(zip(("service",), args[: len(route.args)]))
+                host = args[-1]
+                if not dispatcher.inventory.get(host):
+                    await update.effective_message.reply_text(
+                        fmt.format_error(f"хост {host} не найден"), parse_mode=MD
+                    )
+                    return
+                service = params.get("service")
+                profile = get_profile(dispatcher.inventory.get(host).profile)
+                if not profile.can_restart(service):
+                    await update.effective_message.reply_text(
+                        fmt.format_error(
+                            f"сервис {service} не разрешён. Разрешены: "
+                            f"{', '.join(sorted(profile.ALLOWED_RESTART_SERVICES))}"
+                        ),
+                        parse_mode=MD,
+                    )
+                    return
+                sessions.set(actor.user_id, host)
+                await _ask_confirmation(update, actor, route.action, params, host)
                 return
 
-            msg = await update.message.reply_text(
-                f"🤔 Запрашиваю данные с `{host_alias}` и анализирую…",
-                parse_mode="Markdown",
+            host = _resolve_host(args, actor)
+            if not host:
+                await _need_host(update)
+                return
+            if route.kind is RouteKind.ACTION:
+                sessions.set(actor.user_id, host)
+                await _ask_confirmation(update, actor, route.action, {}, host)
+            else:
+                await _run_checks(update, actor, route, host)
+
+        return handler
+
+    # ── callbacks ───────────────────────────────────────────────────────────
+
+    @authorised
+    async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+        query = update.callback_query
+        await query.answer()
+        parts = (query.data or "").split(":")
+        kind = parts[0] if parts else ""
+
+        try:
+            if kind == "hosts":
+                await _need_host(update, message=query.message)
+
+            elif kind == "host" and len(parts) >= 2:
+                host = parts[1]
+                if not dispatcher.inventory.get(host):
+                    await query.message.edit_text(
+                        fmt.format_error(f"хост {host} не найден"), parse_mode=MD
+                    )
+                    return
+                sessions.set(actor.user_id, host)
+                await query.message.edit_text(
+                    f"{fmt.esc('Сервер:')} `{fmt.esc(host)}`",
+                    parse_mode=MD,
+                    reply_markup=kb.main_menu(host, _supported(host)),
+                )
+
+            elif kind == "menu" and len(parts) >= 2:
+                host = parts[1]
+                await query.message.edit_text(
+                    f"{fmt.esc('Сервер:')} `{fmt.esc(host)}`",
+                    parse_mode=MD,
+                    reply_markup=kb.main_menu(host, _supported(host)),
+                )
+
+            elif kind == "sec" and len(parts) >= 3:
+                section, host = parts[1], parts[2]
+                await query.message.edit_text(
+                    f"{fmt.esc('Сервер:')} `{fmt.esc(host)}`",
+                    parse_mode=MD,
+                    reply_markup=kb.section_menu(section, host, _supported(host)),
+                )
+
+            elif kind == "run" and len(parts) >= 3:
+                route = ROUTES.get(parts[1])
+                host = parts[2]
+                if route is None:
+                    return
+                await query.message.edit_text(
+                    fmt.esc(f"⏳ Опрашиваю {host}…"), parse_mode=MD
+                )
+                await _run_checks(update, actor, route, host, message=query.message)
+
+            elif kind == "act" and len(parts) >= 3:
+                route = ROUTES.get(parts[1])
+                host = parts[2]
+                if route is None or route.kind is not RouteKind.ACTION:
+                    return
+                await _ask_confirmation(
+                    update, actor, route.action, {}, host, message=query.message
+                )
+
+            elif kind in ("ok", "no") and len(parts) >= 2:
+                action_id = parts[1]
+                action, outcome = pending.consume(action_id, actor.user_id)
+                if outcome is ConfirmOutcome.WRONG_USER:
+                    # The entry is left intact: the initiator can still confirm.
+                    await query.answer("Подтвердить может только инициатор", show_alert=True)
+                    return
+                if outcome is not ConfirmOutcome.OK:
+                    await query.message.edit_text(
+                        fmt.format_error("действие устарело или не найдено"), parse_mode=MD
+                    )
+                    return
+                if kind == "no":
+                    await query.message.edit_text(
+                        fmt.esc(f"Отменено: {action.describe()}"), parse_mode=MD
+                    )
+                    return
+                await query.message.edit_text(
+                    fmt.esc(f"⏳ Выполняю: {action.describe()}…"), parse_mode=MD
+                )
+                result = await dispatcher.run_action(
+                    action.action_type, action.params, action.host, actor
+                )
+                await query.message.edit_text(
+                    fmt.format_action_result(result), parse_mode=MD
+                )
+        except Exception:  # noqa: BLE001 - a callback must never die silently
+            logger.exception("callback %r failed", query.data)
+            await query.message.reply_text(
+                fmt.format_error("внутренняя ошибка при обработке действия"), parse_mode=MD
             )
-            results = await dispatcher.run_checks(
-                check_names=["system", "services", "mail_queue", "mail_errors_out"],
-                host_alias=host_alias,
-                user_id=user.id,
-                username=user.username or str(user.id),
-                command=f"nlp:{text[:40]}",
+
+    # ── free text: the agent path ───────────────────────────────────────────
+
+    @authorised
+    async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE, actor: Actor):
+        text = (update.effective_message.text or "").strip()
+        if not text:
+            return
+
+        # An alias mentioned in the message wins over the session default.
+        host = next(
+            (a for a in dispatcher.inventory.aliases() if a.lower() in text.lower()),
+            None,
+        ) or sessions.get(actor.user_id)
+        if not host:
+            await _need_host(update)
+            return
+        sessions.set(actor.user_id, host)
+
+        if not dispatcher.llm.is_available:
+            await update.effective_message.reply_text(
+                fmt.esc("LLM отключён. Выбери проверку в меню или посмотри /help."),
+                parse_mode=MD,
+                reply_markup=kb.main_menu(host, _supported(host)),
             )
-            explanation = ""
-            try:
-                explanation = llm.explain(text, results, host_alias)
-            except Exception as e:
-                logger.error("LLM explain error: %s", e)
+            return
 
-            response = fmt.format_check_results(results, host_alias, llm_summary=explanation)
-            keyboard = kb.followup(host_alias, [r.check_name for r in results])
-            await msg.edit_text(response, parse_mode="Markdown", reply_markup=keyboard)
+        placeholder = await update.effective_message.reply_text(
+            fmt.esc(f"🤔 Подбираю проверки для {host}…"), parse_mode=MD
+        )
+        run = await dispatcher.answer_question(text, host, actor)
+        await _send_run(placeholder, run, "Ответ", host, edit=True)
 
-    # ── Helper: inline section selection ────────────────────────────────────
+    # ── error handler ───────────────────────────────────────────────────────
 
-    def _section_selection_kb():
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        return InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📬 Почта", callback_data="section:mail"),
-                InlineKeyboardButton("🖥 Серверы", callback_data="section:system"),
-            ],
-            [
-                InlineKeyboardButton("🔐 Безопасность", callback_data="section:security"),
-                InlineKeyboardButton("📦 Бэкапы", callback_data="section:backup"),
-            ],
-            [
-                InlineKeyboardButton("⚙️ Обновления", callback_data="section:updates"),
-            ],
-        ])
+    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        logger.exception("unhandled error while processing update", exc_info=context.error)
 
-    # ── Register all handlers ─────────────────────────────────────────────────
-
-    return [
+    handlers = [
         CommandHandler("start", cmd_start),
+        CommandHandler("help", cmd_help),
         CommandHandler("hosts", cmd_hosts),
-        CommandHandler("health", cmd_health),
-        CommandHandler("system", cmd_system),
-        CommandHandler("updates", cmd_updates),
-        CommandHandler("services", cmd_services),
-        CommandHandler("mailq", cmd_mailq),
-        CommandHandler("mailq_deferred", cmd_mailq_deferred),
-        CommandHandler("mail_errors_out", cmd_mail_errors_out),
-        CommandHandler("mail_errors_in", cmd_mail_errors_in),
-        CommandHandler("stats_senders", cmd_stats_senders),
-        CommandHandler("stats_domains", cmd_stats_domains),
-        CommandHandler("fail2ban", cmd_fail2ban),
-        CommandHandler("tls", cmd_tls),
-        CommandHandler("backup", cmd_backup),
-        CommandHandler("restart", cmd_restart),
-        CommandHandler("upgrade", cmd_upgrade),
-        CommandHandler("reboot", cmd_reboot),
-        CallbackQueryHandler(handle_callback),
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text),
     ]
+    handlers += [
+        CommandHandler(route.command, make_command_handler(route))
+        for route in ROUTES.values()
+    ]
+    handlers += [
+        CallbackQueryHandler(on_callback),
+        MessageHandler(filters.TEXT & ~filters.COMMAND, on_text),
+    ]
+    return handlers, on_error

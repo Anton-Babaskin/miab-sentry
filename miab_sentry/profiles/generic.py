@@ -39,6 +39,7 @@ class GenericLinuxProfile(BaseProfile):
             "test -f /var/run/reboot-required && echo REBOOT_REQUIRED || echo NO_REBOOT"
         ),
         "kernel": S("uname -sr"),
+        "cpu_count": S("nproc 2>/dev/null || echo 1"),
         # ── updates ─────────────────────────────────────────────────────────
         # `apt-get -s upgrade` is a dry run; counting "^Inst" lines is exact,
         # unlike grepping apt's human-readable summary.

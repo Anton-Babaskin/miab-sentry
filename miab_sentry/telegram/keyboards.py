@@ -1,149 +1,138 @@
+"""Inline keyboards, generated from the command registry.
+
+All callback_data is ``kind:payload`` with ``:`` as the separator. Host aliases
+are validated as identifiers at inventory load, so they never contain ``:`` and
+positional splitting is safe. Telegram caps callback_data at 64 bytes, which
+:func:`_data` enforces rather than letting the API reject the message.
 """
-Keyboard builders for inline menus.
-All button actions are deterministic — mapped to existing check/action routes.
-"""
+
 from __future__ import annotations
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-# ── Reply keyboard (persistent bottom menu) ─────────────────────────────────
+from miab_sentry.core.registry import ROUTES, SECTIONS, RouteKind, sections_for_profile
 
-MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
-    [
-        ["🖥 Серверы", "📬 Почта"],
-        ["🔐 Безопасность", "📦 Бэкапы"],
-        ["⚙️ Обновления", "📋 Все команды"],
-    ],
-    resize_keyboard=True,
-    one_time_keyboard=False,
-)
-
-# ── Callback data prefixes ───────────────────────────────────────────────────
-# Format: "prefix:payload"
-# Examples:
-#   section:mail              → show host list for mail section
-#   host:miab-prod:mail       → user selected host for mail section
-#   run:mailq:miab-prod       → run a specific check
-#   confirm:uuid              → confirm a pending action
-#   cancel:uuid               → cancel a pending action
-#   back:mail                 → go back to host list for section
-#   menu:main                 → go to main menu
+CB_LIMIT = 64
 
 
-def _btn(label: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(label, callback_data=data)
+def _data(*parts: str) -> str:
+    data = ":".join(str(p) for p in parts)
+    if len(data.encode()) > CB_LIMIT:  # pragma: no cover - guarded by alias validation
+        raise ValueError(f"callback_data too long: {data!r}")
+    return data
 
 
-def _kb(*rows: list[InlineKeyboardButton]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(list(rows))
-
-
-# ── Section menus (after host is selected) ──────────────────────────────────
-
-def mail_menu(host: str) -> InlineKeyboardMarkup:
-    return _kb(
-        [_btn("📊 Очередь", f"run:mailq:{host}"), _btn("📭 Отложенные", f"run:mailq_deferred:{host}")],
-        [_btn("📤 Ошибки исход.", f"run:mail_errors_out:{host}"), _btn("📥 Ошибки входящ.", f"run:mail_errors_in:{host}")],
-        [_btn("👤 Топ отправ.", f"run:stats_senders:{host}"), _btn("🌐 Топ доменов", f"run:stats_domains:{host}")],
-        [_btn("⬅️ Назад", f"back:mail"), _btn("🏠 Меню", "menu:main")],
-    )
-
-
-def system_menu(host: str) -> InlineKeyboardMarkup:
-    return _kb(
-        [_btn("❤️ Health", f"run:health:{host}"), _btn("🖥 Система", f"run:system:{host}")],
-        [_btn("🔧 Сервисы", f"run:services:{host}")],
-        [_btn("⬅️ Назад", "back:system"), _btn("🏠 Меню", "menu:main")],
-    )
-
-
-def security_menu(host: str) -> InlineKeyboardMarkup:
-    return _kb(
-        [_btn("🔒 Fail2ban", f"run:fail2ban:{host}"), _btn("🔐 TLS", f"run:tls:{host}")],
-        [_btn("⬅️ Назад", "back:security"), _btn("🏠 Меню", "menu:main")],
-    )
-
-
-def backup_menu(host: str) -> InlineKeyboardMarkup:
-    return _kb(
-        [_btn("💿 Статус бэкапа", f"run:backup:{host}")],
-        [_btn("⬅️ Назад", "back:backup"), _btn("🏠 Меню", "menu:main")],
-    )
-
-
-def updates_menu(host: str) -> InlineKeyboardMarkup:
-    return _kb(
-        [_btn("🔍 Проверить", f"run:updates:{host}")],
-        [_btn("⬆️ Установить", f"action:upgrade:{host}"), ],
-        [_btn("⬅️ Назад", "back:updates"), _btn("🏠 Меню", "menu:main")],
-    )
-
-
-# Map section name → menu builder
-SECTION_MENUS: dict[str, callable] = {
-    "mail": mail_menu,
-    "system": system_menu,
-    "security": security_menu,
-    "backup": backup_menu,
-    "updates": updates_menu,
-}
-
-SECTION_LABELS = {
-    "mail": "📬 Почта",
-    "system": "🖥 Серверы",
-    "security": "🔐 Безопасность",
-    "backup": "📦 Бэкапы",
-    "updates": "⚙️ Обновления",
-}
-
-# ── Host selection keyboard ──────────────────────────────────────────────────
-
-def host_selection(hosts, section: str) -> InlineKeyboardMarkup:
+def main_menu(host: str, supported_checks: set[str]) -> InlineKeyboardMarkup:
+    """Sections available for this host's profile."""
+    grouped = sections_for_profile(supported_checks)
     rows = []
-    row = []
-    for h in hosts:
-        row.append(_btn(f"{'⭐' if h.profile == 'miab' else '🖥'} {h.alias}", f"host:{h.alias}:{section}"))
+    row: list[InlineKeyboardButton] = []
+    for key in SECTIONS:
+        if key not in grouped:
+            continue
+        row.append(InlineKeyboardButton(SECTIONS[key], callback_data=_data("sec", key, host)))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([_btn("🏠 Меню", "menu:main")])
+    rows.append([InlineKeyboardButton("🖧 Другой сервер", callback_data=_data("hosts"))])
     return InlineKeyboardMarkup(rows)
 
 
-# ── Confirmation keyboard ────────────────────────────────────────────────────
+def section_menu(section: str, host: str, supported_checks: set[str]) -> InlineKeyboardMarkup:
+    grouped = sections_for_profile(supported_checks)
+    rows = []
+    row: list[InlineKeyboardButton] = []
+    for route in grouped.get(section, []):
+        if route.kind is RouteKind.ACTION and route.args:
+            # Commands taking a free argument (e.g. /restart <service>) cannot
+            # be reduced to a single button; they stay typed.
+            continue
+        kind = "act" if route.kind is RouteKind.ACTION else "run"
+        row.append(
+            InlineKeyboardButton(route.title, callback_data=_data(kind, route.command, host))
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("‹ Назад", callback_data=_data("menu", host))])
+    return InlineKeyboardMarkup(rows)
+
+
+def host_list(aliases: list[str]) -> InlineKeyboardMarkup:
+    rows = []
+    row: list[InlineKeyboardButton] = []
+    for alias in aliases[:40]:
+        row.append(InlineKeyboardButton(alias, callback_data=_data("host", alias)))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
 
 def confirmation(action_id: str) -> InlineKeyboardMarkup:
-    return _kb(
+    return InlineKeyboardMarkup(
         [
-            _btn("✅ Подтвердить", f"confirm:{action_id}"),
-            _btn("❌ Отмена", f"cancel:{action_id}"),
+            [
+                InlineKeyboardButton("✅ Подтвердить", callback_data=_data("ok", action_id)),
+                InlineKeyboardButton("❌ Отмена", callback_data=_data("no", action_id)),
+            ]
         ]
     )
 
 
-# ── Follow-up buttons after a check result ───────────────────────────────────
+def followup(host: str, check_names: list[str], supported: set[str]) -> InlineKeyboardMarkup | None:
+    """Context-sensitive next actions after a check result.
 
-def followup(host: str, check_names: list[str]) -> InlineKeyboardMarkup | None:
-    followup_map = {
-        "mail_queue": ("📭 Отложенные", f"run:mailq_deferred:{host}"),
-        "mail_errors_out": ("📥 Ошибки вход.", f"run:mail_errors_in:{host}"),
-        "system": ("⚙️ Обновления", f"run:updates:{host}"),
-        "updates": ("⬆️ Установить", f"action:upgrade:{host}"),
-        "services": ("📬 Очередь почты", f"run:mailq:{host}"),
-        "fail2ban": ("🔐 TLS", f"run:tls:{host}"),
-    }
+    Buttons are real callbacks that run the follow-up command, not hints.
+    """
+    suggestions: list[tuple[str, str]] = []
 
-    btns = []
+    def add(command: str) -> None:
+        route = ROUTES.get(command)
+        if not route or any(c == command for c, _ in suggestions):
+            return
+        if route.kind is RouteKind.CHECKS and not set(route.checks) <= supported:
+            return
+        suggestions.append((command, route.title))
+
     for name in check_names:
-        if name in followup_map:
-            label, data = followup_map[name]
-            btns.append(_btn(label, data))
+        if name in ("mail_queue", "mail_deferred"):
+            add("mailq_deferred")
+            add("mail_errors_out")
+        elif name == "mail_errors_out":
+            add("stats_domains")
+            add("tls")
+        elif name == "mail_errors_in":
+            add("fail2ban")
+        elif name == "updates":
+            add("upgrade")
+        elif name == "services":
+            add("system")
+        elif name == "system":
+            add("updates")
+        elif name in ("vpn_status", "vpn_traffic"):
+            add("vpn")
+        elif name.startswith("pve_"):
+            add("pve")
 
-    if not btns:
+    if not suggestions:
         return None
 
-    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
-    rows.append([_btn("🏠 Меню", "menu:main")])
+    rows = []
+    row: list[InlineKeyboardButton] = []
+    for command, title in suggestions[:4]:
+        kind = "act" if ROUTES[command].kind is RouteKind.ACTION else "run"
+        row.append(InlineKeyboardButton(title, callback_data=_data(kind, command, host)))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("☰ Меню", callback_data=_data("menu", host))])
     return InlineKeyboardMarkup(rows)

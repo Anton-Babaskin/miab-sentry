@@ -22,6 +22,7 @@ class ProxmoxProfile(GenericLinuxProfile):
             k: _BASE[k]
             for k in (
                 "uptime", "load", "memory", "disk", "reboot_required", "kernel",
+                "cpu_count",
                 "updates_list", "security_updates",
                 "service_status", "service_info",
                 "fail2ban_status", "fail2ban_jail",
