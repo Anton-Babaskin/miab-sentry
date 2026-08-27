@@ -1,39 +1,40 @@
+"""Reboot the host."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from miab_sentry.checks.base import CheckResult
+from miab_sentry.actions.base import BaseAction
+from miab_sentry.ssh.executor import SSHConnectionError
 
 if TYPE_CHECKING:
-    from miab_sentry.ssh.executor import SSHExecutor
+    from miab_sentry.checks.base import CheckResult
     from miab_sentry.profiles.base import BaseProfile
+    from miab_sentry.ssh.executor import SSHExecutor
 
 
-class RebootAction:
-    NAME = "reboot"
+class RebootAction(BaseAction):
+    NAME = "reboot_host"
+    TITLE = "Перезагрузка хоста"
 
-    def execute(self, executor: "SSHExecutor", profile: "BaseProfile") -> CheckResult:
+    async def execute(
+        self, executor: "SSHExecutor", profile: "BaseProfile", **params
+    ) -> "CheckResult":
         host = executor.host_alias
         try:
-            r = executor.run_check("reboot_host", profile)
-        except Exception as e:
-            return CheckResult(
-                host=host,
-                check_name=self.NAME,
-                status="error",
-                summary=f"ошибка команды перезагрузки: {e}",
-                details={"error": str(e)},
+            # Scheduled a few seconds out via systemd-run so the SSH channel
+            # closes cleanly instead of the connection dropping mid-command.
+            r = await executor.run_action("reboot_host", profile)
+        except SSHConnectionError as exc:
+            # A dropped connection during reboot is expected, not a failure.
+            return self._result(
+                host, "ok",
+                "команда перезагрузки отправлена, соединение закрыто",
+                {"detail": str(exc)},
             )
-
-        success = r.exit_code == 0
-        return CheckResult(
-            host=host,
-            check_name=self.NAME,
-            status="ok" if success else "error",
-            summary=(
-                "перезагрузка запланирована через 1 мин"
-                if success
-                else f"ошибка перезагрузки: {r.stderr[:200]}"
-            ),
-            details={"exit_code": r.exit_code, "output": r.stdout[:300]},
+        return self._result(
+            host, "ok" if r.ok else "warning",
+            "перезагрузка запланирована через 5 секунд" if r.ok
+            else f"команда вернула код {r.exit_code}",
+            {"exit_code": r.exit_code}, r.stdout + r.stderr,
         )
