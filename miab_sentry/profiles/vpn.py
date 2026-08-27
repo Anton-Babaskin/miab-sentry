@@ -1,39 +1,77 @@
-from .generic import GenericLinuxProfile
+"""WireGuard / OpenVPN gateway profile.
+
+Set ``profile: vpn`` in inventory. Mail checks are deliberately absent from
+SUPPORTED_CHECKS -- asking a VPN gateway about its mail queue is meaningless,
+and the registry uses that set to decide which commands to offer.
+"""
+
+from __future__ import annotations
+
+from miab_sentry.profiles.base import CommandSpec
+from miab_sentry.profiles.generic import GenericLinuxProfile
+from miab_sentry.ssh.params import COUNT, IDENT, IFACE
+
+S = CommandSpec
+
+_BASE = GenericLinuxProfile.COMMANDS
 
 
 class VPNProfile(GenericLinuxProfile):
-    """
-    VPN server profile (WireGuard / OpenVPN).
-    Extends generic Linux with VPN-specific commands.
-    Set profile: vpn in inventory for WireGuard-based hosts.
-    """
-
     COMMANDS = {
-        **GenericLinuxProfile.COMMANDS,
-
-        # WireGuard
-        "vpn_service_status": "systemctl is-active wg-quick@wg0 2>&1 || systemctl is-active wireguard 2>&1",
-        "vpn_peers": "wg show 2>&1",
-        "vpn_traffic": "wg show all transfer 2>&1",
-        "vpn_interface": "ip addr show wg0 2>&1 || ip addr show tun0 2>&1",
-
-        # OpenVPN fallback
-        "openvpn_status": "systemctl is-active openvpn 2>&1",
-        "openvpn_clients": "cat /var/run/openvpn/openvpn-status.log 2>/dev/null | grep ^CLIENT_LIST | tail -20",
-
-        # Firewall
-        "firewall_status": "ufw status numbered 2>&1 || iptables -L -n --line-numbers 2>&1 | head -40",
-
-        # Recent errors
-        "vpn_errors": "journalctl -u wg-quick@wg0 -u wireguard --since '1 hour ago' --no-pager 2>/dev/null | tail -30",
+        # Only the system-level commands carry over; mail commands are dropped
+        # so they cannot be invoked against a host that has no mail stack.
+        **{
+            k: _BASE[k]
+            for k in (
+                "uptime", "load", "memory", "disk", "reboot_required", "kernel",
+                "updates_list", "security_updates",
+                "service_status", "service_info",
+                "fail2ban_status", "fail2ban_jail",
+                "restart_service", "install_updates", "reboot_host",
+            )
+        },
+        # `wg show` prints one 'peer:' line per peer. The previous
+        # implementation counted lines matching peer OR endpoint, which
+        # double-counted every connected peer.
+        "wg_show": S("wg show -- $iface 2>&1", {"iface": IFACE}),
+        "wg_peer_count": S(
+            "wg show -- $iface peers 2>/dev/null | grep -c .", {"iface": IFACE}
+        ),
+        "wg_transfer": S("wg show -- $iface transfer 2>&1", {"iface": IFACE}),
+        "wg_interfaces": S("wg show interfaces 2>&1"),
+        "iface_state": S(
+            "ip -o link show dev $iface 2>&1 | head -n 1", {"iface": IFACE}
+        ),
+        "openvpn_clients": S(
+            "cat /var/log/openvpn/openvpn-status.log 2>/dev/null | head -n $limit",
+            {"limit": COUNT},
+        ),
+        "vpn_errors": S(
+            "journalctl -u wg-quick@$iface -u openvpn --since '24 hours ago' "
+            "-p err --no-pager 2>/dev/null | tail -n $limit",
+            {"iface": IFACE, "limit": COUNT},
+        ),
+        "firewall_status": S("nft list ruleset 2>/dev/null | head -n 40"),
     }
 
+    VPN_SERVICES = ["wg-quick@wg0", "openvpn"]
     MAIL_SERVICES: list[str] = []
 
-    VPN_SERVICES = ["wg-quick@wg0", "wireguard", "openvpn"]
-
-    ALLOWED_RESTART_SERVICES = GenericLinuxProfile.ALLOWED_RESTART_SERVICES | {
+    ALLOWED_RESTART_SERVICES = {
         "wg-quick@wg0",
-        "wireguard",
+        "wg-quick@wg1",
         "openvpn",
+        "fail2ban",
+        "nftables",
+        "ssh",
+        "sshd",
+    }
+
+    SUPPORTED_CHECKS = {
+        "system",
+        "updates",
+        "services",
+        "fail2ban",
+        "vpn_status",
+        "vpn_traffic",
     }

@@ -1,84 +1,64 @@
-from .generic import GenericLinuxProfile
+"""Mail-in-a-Box profile.
+
+Inherits the generic Linux whitelist and overrides the parts where MIAB has
+its own layout or management CLI: a fixed backup path, its own service set,
+and `management/status_checks.py` for an authoritative health verdict.
+"""
+
+from __future__ import annotations
+
+from miab_sentry.profiles.base import CommandSpec
+from miab_sentry.profiles.generic import GENERIC_CHECKS, GenericLinuxProfile
+
+S = CommandSpec
+
+MIAB_ROOT = "/root/mailinabox"
+MIAB_BACKUP_PATH = "/home/user-data/backup"
 
 
 class MIABProfile(GenericLinuxProfile):
-    """
-    Mail-in-a-Box profile.
-    Uses MIAB management scripts where available; falls back to standard Linux.
-    MIAB stores logs in /var/log/syslog, backups in /home/user-data/backups.
-    """
+    """Mail-in-a-Box on Ubuntu."""
+
+    DEFAULT_BACKUP_PATH = MIAB_BACKUP_PATH
 
     COMMANDS = {
         **GenericLinuxProfile.COMMANDS,
-
-        # MIAB uses syslog, not mail.log
-        "mail_errors_out": (
-            "grep -E 'status=(bounced|deferred)|Connection (refused|timed out)' "
-            "/var/log/syslog 2>/dev/null | tail -60"
+        # MIAB ships its own status checks; this is the same verdict the admin
+        # panel shows, so it beats re-deriving health from raw systemd state.
+        "miab_status": S(
+            f"cd {MIAB_ROOT} && management/status_checks.py 2>&1 | tail -n 60"
         ),
-        "mail_errors_out_count": (
-            "grep -cE 'status=bounced' /var/log/syslog 2>/dev/null || echo 0"
+        "miab_version": S(f"cat {MIAB_ROOT}/VERSION 2>/dev/null || echo unknown"),
+        # MIAB writes duplicity backups here and records the plan in backup.py.
+        "miab_backup_status": S(
+            f"cd {MIAB_ROOT} && management/backup.py --status 2>&1 | tail -n 30"
         ),
-        "mail_deferred_count": (
-            "grep -cE 'status=deferred' /var/log/syslog 2>/dev/null || echo 0"
+        # Its mail log is the standard location, but roundcube/dovecot detail
+        # lives in the MIAB-specific tool.
+        "miab_mail_log": S(
+            f"cd {MIAB_ROOT} && management/mail_log.py -t 1 2>&1 | tail -n 40"
         ),
-        "mail_errors_in": (
-            "grep -E 'reject:|NOQUEUE' /var/log/syslog 2>/dev/null | tail -60"
-        ),
-        "mail_errors_in_count": (
-            "grep -cE 'reject:|NOQUEUE' /var/log/syslog 2>/dev/null || echo 0"
-        ),
-        "stats_senders": (
-            "grep 'status=sent' /var/log/syslog 2>/dev/null "
-            "| grep -oP 'from=<\\K[^>]+' | sort | uniq -c | sort -rn | head -20"
-        ),
-        "stats_domains": (
-            "grep 'status=sent' /var/log/syslog 2>/dev/null "
-            "| grep -oP 'to=<[^@>]+@\\K[^>]+' | sort | uniq -c | sort -rn | head -20"
-        ),
-        "mailq_count": "postqueue -p 2>/dev/null | tail -1",
-        "mailq_deferred_count": (
-            "postqueue -p 2>/dev/null | grep -c '^!' 2>/dev/null || echo 0"
-        ),
-        "mailq_deferred_list": (
-            "postqueue -p 2>/dev/null | grep -A4 '^!' | head -80"
-        ),
-
-        # MIAB-specific backup check
-        "backup_stat": (
-            "stat -c '%Y %n' $backup_path/encrypted 2>/dev/null "
-            "|| stat -c '%Y %n' $backup_path 2>/dev/null || echo 'missing'"
-        ),
-        "backup_ls": "ls -lth $backup_path 2>/dev/null | head -10",
-
-        # MIAB status via management CLI
-        "miab_status": (
-            "cd /home/user-data && "
-            "python3 /usr/local/lib/mailinabox/management/status_checks.py 2>/dev/null | head -60"
-        ),
-
-        # TLS certs stored by MIAB
-        "miab_tls_certs": "ls -la /home/user-data/ssl/ 2>/dev/null",
-
-        # MIAB nsd / bind for DNS
-        "dns_status": "systemctl is-active nsd 2>&1 || systemctl is-active bind9 2>&1",
     }
 
     MAIL_SERVICES = [
         "postfix",
         "dovecot",
-        "spamassassin",
-        "opendkim",
         "nginx",
-        "fail2ban",
+        "php8.0-fpm",
+        "opendkim",
+        "opendmarc",
         "nsd",
-        "postgrey",
     ]
 
     ALLOWED_RESTART_SERVICES = GenericLinuxProfile.ALLOWED_RESTART_SERVICES | {
+        "opendkim",
+        "opendmarc",
         "nsd",
+        "php8.0-fpm",
+        "php8.1-fpm",
+        "php8.2-fpm",
+        "spampd",
         "postgrey",
-        "mailinabox",
     }
 
-    DEFAULT_BACKUP_PATH = "/home/user-data/backups"
+    SUPPORTED_CHECKS = set(GENERIC_CHECKS) | {"miab_status"}
